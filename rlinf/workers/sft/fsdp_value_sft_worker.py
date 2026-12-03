@@ -28,13 +28,6 @@ import numpy as np
 import torch
 from omegaconf import DictConfig
 
-from rlinf.data.datasets.recap.utils import (
-    load_return_stats_from_dataset,
-)
-from rlinf.data.datasets.recap.value_dataset import (
-    ValueDataLoaderImpl,
-    ValueMixtureDataset,
-)
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 from rlinf.models import get_model
 from rlinf.scheduler import Worker
@@ -147,7 +140,17 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
         except (ImportError, AttributeError):
             pass
 
-        from rlinf.data.datasets.recap.value_dataset import ValueDataset
+        if self.cfg.data.get("loader") is not None:
+            from rlinf.data.datasets.recap.episodes import build_episode_dataloaders
+
+            return build_episode_dataloaders(self.cfg, self._rank, self._world_size)
+
+        from rlinf.data.datasets.recap.utils import load_return_stats_from_dataset
+        from rlinf.data.datasets.recap.value_dataset import (
+            ValueDataLoaderImpl,
+            ValueDataset,
+            ValueMixtureDataset,
+        )
         from rlinf.models.embodiment.value_model.recap.data_collator import (
             ValueDataCollator,
         )

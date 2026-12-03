@@ -16,14 +16,18 @@
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-from torch.utils.data import Dataset
+from hydra.utils import instantiate
+from omegaconf import DictConfig
+from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 
 @dataclass(frozen=True)
@@ -116,3 +120,65 @@ def split_episodes(
         EpisodeDataset(loader, target, range(train_count)),
         EpisodeDataset(loader, target, range(train_count, count)),
     )
+
+
+class _BatchLoader(DataLoader):
+    """Forward RLinf epoch updates to the distributed sampler."""
+
+    def set_epoch(self, epoch: int) -> None:
+        self.sampler.set_epoch(epoch)
+
+
+def build_episode_dataloaders(
+    cfg: DictConfig, rank: int, world_size: int
+) -> tuple[DataLoader, list[tuple[str, DataLoader]], DictConfig]:
+    """Instantiate the format, label strategy and model-specific collator independently."""
+    data = cfg.data
+    if len(data.train_data_paths) != 1:
+        raise ValueError("An episode split requires one source dataset")
+    source = instantiate(
+        data.loader, dataset_path=data.train_data_paths[0].dataset_path
+    )
+    target = instantiate(data.target)
+    train, test = split_episodes(source, target, data.train_count)
+    if rank == 0:
+        manifest = {
+            name: {"episode_ids": ds.episode_ids, "frames": len(ds)}
+            for name, ds in (("train", train), ("test", test))
+        }
+        path = Path(cfg.runner.logger.log_path) / "split.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    def batches(dataset: EpisodeDataset, training: bool) -> DataLoader:
+        workers = data.train_num_workers if training else data.eval_num_workers
+        kwargs = {}
+        if workers:
+            kwargs.update(
+                persistent_workers=data.persistent_workers,
+                prefetch_factor=data.prefetch_factor,
+                multiprocessing_context=data.multiprocessing_context,
+            )
+        sampler = DistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=training,
+            seed=data.seed,
+            drop_last=training,
+        )
+        return _BatchLoader(
+            dataset,
+            sampler=sampler,
+            drop_last=training,
+            batch_size=cfg.actor.micro_batch_size if training else data.eval_batch_size,
+            collate_fn=instantiate(data.collator, train=training, _convert_="all"),
+            num_workers=workers,
+            pin_memory=data.pin_memory,
+            **kwargs,
+        )
+
+    train_loader = batches(train, True)
+    if not len(train_loader):
+        raise ValueError("Training split is smaller than one distributed batch")
+    return train_loader, [("test", batches(test, False))], data
