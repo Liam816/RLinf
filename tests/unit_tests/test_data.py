@@ -6779,3 +6779,21 @@ def test_recap_episode_split_and_replaceable_targets():
             split_episodes(source, ReCapTarget(), count)
     with pytest.raises(ValueError, match="Invalid frame targets"):
         split_episodes(source, lambda episode: np.full(len(episode), np.nan), 150)
+
+
+def test_recap_episode_kvdb_rejects_label_misalignment():
+    from rlinf.data.datasets.recap.atom_kvdb import AtomKVDBLoader
+
+    label = {
+        "pose": [{"joint_state": [1.0], "act_joint_state": [2.0]}],
+        "index": [0],
+        "is_success": True,
+    }
+    episode = AtomKVDBLoader._parse_episode(0, label, 1)
+    np.testing.assert_array_equal(episode.actions, [[2.0]])
+    with pytest.raises(ValueError, match="indices"):
+        AtomKVDBLoader._parse_episode(0, {**label, "index": [1]}, 1)
+    with pytest.raises(ValueError, match="boolean"):
+        AtomKVDBLoader._parse_episode(0, {**label, "is_success": "false"}, 1)
+    with pytest.raises(ValueError, match="joint_state"):
+        AtomKVDBLoader._parse_episode(0, label, 2)
