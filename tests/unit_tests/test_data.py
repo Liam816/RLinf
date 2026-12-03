@@ -6708,3 +6708,74 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert len(seen_models) == 1
     assert seen_models[0].discrete_state_input is False
     assert seen_models[0].max_token_len == 128
+
+
+def _value_episode(steps: int, success: bool = True):
+    from rlinf.data.datasets.recap.episodes import Episode
+
+    return Episode(
+        states=np.zeros((steps, 2), dtype=np.float32),
+        actions=np.arange(steps, dtype=np.float32)[:, None],
+        is_success=success,
+    )
+
+
+def test_recap_episode_rewards_returns_and_normalization():
+    from rlinf.data.datasets.recap.targets import ReCapTarget
+
+    target = ReCapTarget(normalize=True, return_min=-437.0)
+    episode = _value_episode(4)
+    np.testing.assert_array_equal(target.rewards(episode), [-1, -1, -1, 0])
+    np.testing.assert_array_equal(target.returns(episode), [-3, -2, -1, 0])
+    np.testing.assert_allclose(target(episode), np.arange(-3, 1) / 437)
+    np.testing.assert_array_equal(target(_value_episode(1)), [0])
+    np.testing.assert_array_equal(
+        target.returns(_value_episode(3, False)), [-302, -301, -300]
+    )
+    discounted = ReCapTarget(gamma=0.5, failure_reward=-4.0)
+    np.testing.assert_array_equal(discounted(_value_episode(3, False)), [-2.5, -3, -4])
+    with pytest.raises(ValueError, match="bounds"):
+        target(_value_episode(200, False))
+    with pytest.raises(ValueError, match="empty"):
+        target(_value_episode(0))
+    with pytest.raises(ValueError, match="return_min"):
+        ReCapTarget(normalize=True, return_min=0.0)
+
+
+def test_recap_episode_split_and_replaceable_targets():
+    from rlinf.data.datasets.recap.episodes import (
+        EpisodeDataLoader,
+        EpisodeTarget,
+        split_episodes,
+    )
+    from rlinf.data.datasets.recap.targets import ReCapTarget
+
+    class MemoryLoader(EpisodeDataLoader):
+        episodes = tuple(_value_episode(i % 3 + 1) for i in range(167))
+
+        def read_frame(self, episode_index, frame_index):
+            return {"actions": self.episodes[episode_index].actions[frame_index]}
+
+    class ActionTarget(EpisodeTarget):
+        def __call__(self, episode):
+            return episode.actions[:, 0]
+
+    source = MemoryLoader()
+    train, test = split_episodes(source, ReCapTarget(), 150)
+    assert train.episode_ids == tuple(range(150))
+    assert test.episode_ids == tuple(range(150, 167))
+    assert len(train) + len(test) == sum(map(len, source.episodes))
+    assert train[len(train) - 1]["episode_index"] == 149
+    assert train[len(train) - 1]["target_values"] == 0
+    assert test[0]["episode_index"] == 150
+    assert test[0]["frame_index"] == 0
+    alternative, _ = split_episodes(source, ActionTarget(), 150)
+    assert train[2]["target_values"] == 0
+    assert alternative[2]["target_values"] == 1
+    with pytest.raises(IndexError):
+        test[len(test)]
+    for count in (0, 167):
+        with pytest.raises(ValueError, match="train_count"):
+            split_episodes(source, ReCapTarget(), count)
+    with pytest.raises(ValueError, match="Invalid frame targets"):
+        split_episodes(source, lambda episode: np.full(len(episode), np.nan), 150)
