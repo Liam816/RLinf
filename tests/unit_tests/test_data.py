@@ -6846,3 +6846,101 @@ def test_recap_episode_collator_preserves_height_width_and_ids():
     assert batch["episode_index"].item() == 150
     assert batch["frame_index"].item() == 9
     assert batch["target_values"].item() == -0.5
+
+
+def test_recap_episode_replay_matches_saved_test_rows(tmp_path):
+    from examples.offline_rl.advantage_labeling.recap.process.serve_value_replay import (
+        read_predictions,
+    )
+
+    split = {"episode_ids": [7, 8], "frames": 3}
+    path = tmp_path / "test.npz"
+    columns = {
+        "episode": [8, 7, 8],
+        "frame": [1, 0, 0],
+        "prediction": [-0.25, 0.0, -0.5],
+        "target": [0.0, 0.0, -0.5],
+    }
+    np.savez(path, **columns)
+    first, second = read_predictions(path, split)
+    assert first["id"] == 7
+    assert second == {
+        "id": 8,
+        "prediction": [-0.5, -0.25],
+        "target": [-0.5, 0.0],
+        "mae": 0.125,
+        "peak": 1,
+    }
+
+    for changes, message in [
+        ({"episode": [8, 6, 8]}, "test split"),
+        ({"frame": [0, 0, 0]}, "unique consecutive"),
+        ({"frame": [2, 0, 0]}, "unique consecutive"),
+        ({"frame": [1.0, 0.0, 0.0]}, "integer"),
+        ({"prediction": [-0.25, np.nan, -0.5]}, "finite"),
+        ({"target": [0.0, 0.0]}, "finite"),
+    ]:
+        np.savez(path, **{**columns, **changes})
+        with pytest.raises(ValueError, match=message):
+            read_predictions(path, split)
+
+
+def test_recap_episode_replay_encodes_matching_camera_frames(tmp_path):
+    av = pytest.importorskip("av")
+    from examples.offline_rl.advantage_labeling.recap.process.serve_value_replay import (
+        CAMERAS,
+        encode_views,
+    )
+    from rlinf.data.datasets.recap.episodes import EpisodeDataLoader
+
+    class RGBLoader(EpisodeDataLoader):
+        episodes = (_value_episode(3),)
+
+        def read_frame(self, episode_index, frame_index):
+            colors = np.eye(3, dtype=np.uint8) * (64 + 64 * frame_index)
+            return {
+                "images": {
+                    key: np.broadcast_to(colors[i], (32, 32, 3))
+                    for i, key in enumerate(CAMERAS)
+                }
+            }
+
+    source = RGBLoader()
+    path = tmp_path / "views.mp4"
+    encode_views(source.iter_images(0), CAMERAS, path, fps=30, count=3)
+    with av.open(str(path)) as clip:
+        frames = list(clip.decode(video=0))
+        assert len(frames) == 3
+        for i, frame in enumerate(frames):
+            assert frame.time == pytest.approx(i / 30)
+            rgb = frame.to_ndarray(format="rgb24")
+            assert rgb.shape == (32, 96, 3)
+            np.testing.assert_allclose(
+                rgb[16, 16::32], np.eye(3) * (64 + 64 * i), atol=5
+            )
+
+    original = path.read_bytes()
+    with pytest.raises(ValueError):
+        encode_views(source.iter_images(0), CAMERAS, path, fps=30, count=4)
+    assert path.read_bytes() == original
+
+
+def test_recap_episode_replay_serves_only_test_clips(tmp_path):
+    pytest.importorskip("starlette")
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+
+    from examples.offline_rl.advantage_labeling.recap.process.serve_value_replay import (
+        create_app,
+    )
+
+    clip = tmp_path / "test.mp4"
+    clip.write_bytes(bytes(range(64)))
+    manifest = {"step": 4, "episodes": [{"id": 8}]}
+    with TestClient(create_app(manifest, {8: clip})) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/api/replay").json() == manifest
+        assert client.get("/media/7.mp4").status_code == 404
+        response = client.get("/media/8.mp4", headers={"Range": "bytes=4-11"})
+        assert response.status_code == 206
+        assert response.content == bytes(range(4, 12))
