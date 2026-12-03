@@ -6797,3 +6797,31 @@ def test_recap_episode_kvdb_rejects_label_misalignment():
         AtomKVDBLoader._parse_episode(0, {**label, "is_success": "false"}, 1)
     with pytest.raises(ValueError, match="joint_state"):
         AtomKVDBLoader._parse_episode(0, label, 2)
+
+
+def test_recap_episode_collator_preserves_height_width_and_ids():
+    from rlinf.models.embodiment.value_model.recap.data_collator import (
+        VisionValueCollator,
+    )
+    from rlinf.models.embodiment.value_model.recap.processing import ValueImageProcessor
+
+    processor = ValueImageProcessor(image_size=(32, 64), do_augment=True)
+    collate = VisionValueCollator(processor, state_width=4, train=False)
+    example = {
+        "images": {
+            key: np.zeros((48, 96, 3), dtype=np.uint8) for key in processor.image_keys
+        },
+        "image_masks": dict.fromkeys(processor.image_keys, True),
+        "state": np.asarray([1.0, 2.0], dtype=np.float32),
+        "target_values": np.float32(-0.5),
+        "task_id": 0,
+        "episode_index": 150,
+        "frame_index": 9,
+    }
+    batch = collate([example])
+    obs = batch["observation"]
+    assert all(image.shape == (1, 3, 32, 64) for image in obs["images"].values())
+    assert obs["state"].tolist() == [[1, 2, 0, 0]]
+    assert batch["episode_index"].item() == 150
+    assert batch["frame_index"].item() == 9
+    assert batch["target_values"].item() == -0.5

@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.utils.data import default_collate
 from transformers.data.data_collator import DataCollatorMixin
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,37 @@ def stack_tensors(list_of_dicts: list[dict[str, Any]]) -> dict[str, torch.Tensor
                 filled_tensors.append(t)
         stacked_dict[key] = torch.stack(filled_tensors)
     return stacked_dict
+
+
+@dataclass
+class VisionValueCollator:
+    """Build tokenizer-free value observations while retaining frame IDs for evaluation."""
+
+    image_processor: Any
+    state_width: int
+    train: bool = True
+
+    def __call__(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
+        """Process all views with training augmentation disabled for held-out frames."""
+        batch = default_collate(examples)
+        processed = self.image_processor(
+            images=batch.pop("images"),
+            image_masks=batch.pop("image_masks"),
+            return_tensors="pt",
+            train=self.train,
+        )
+        state = batch.pop("state")
+        if state.shape[-1] > self.state_width:
+            raise ValueError("state_width is smaller than the source state dimension")
+        batch["observation"] = {
+            "images": processed["pixel_values"],
+            "image_masks": processed["image_masks"],
+            "state": torch.nn.functional.pad(
+                state, (0, self.state_width - state.shape[-1])
+            ),
+            "task_id": batch.pop("task_id"),
+        }
+        return batch
 
 
 @dataclass
@@ -242,4 +274,4 @@ class ValueDataCollator(DataCollatorMixin):
         return batch
 
 
-__all__ = ["ValueDataCollator", "stack_tensors"]
+__all__ = ["ValueDataCollator", "VisionValueCollator", "stack_tensors"]
