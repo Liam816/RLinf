@@ -421,8 +421,8 @@ class BaseMultiViewImageProcessor(ImageProcessingMixin):
             if self.do_resize and tuple(image.shape[1:3]) != tuple(self.image_size):
                 image = resize_with_pad(
                     image,
-                    self.image_size[1],
-                    self.image_size[0],
+                    height=self.image_size[0],
+                    width=self.image_size[1],
                     float_pad_value=self._float_pad_value,
                     float_clamp_range=self._float_clamp_range,
                 )
