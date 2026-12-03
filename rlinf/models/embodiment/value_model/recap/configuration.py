@@ -179,6 +179,7 @@ class VLMBaseConfig(PretrainedConfig):
         action_loss_weight: float = 1.0,
         eos_token_id: int = 1,
         stop_gradient_to_vlm: bool = False,
+        attention_implementation: Optional[str] = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -205,6 +206,7 @@ class VLMBaseConfig(PretrainedConfig):
         self.action_loss_weight = action_loss_weight
         self.eos_token_id = eos_token_id
         self.stop_gradient_to_vlm = stop_gradient_to_vlm
+        self.attention_implementation = attention_implementation
 
     @classmethod
     def from_dict(cls, config_dict, **kwargs):
@@ -248,6 +250,23 @@ class ValueCriticConfig(VLMBaseConfig):
         siglip_path: str | None = None,
         gemma3_path: str | None = None,
         value_dropout: float = 0.0,
+        backbone_type: str = "siglip_gemma3",
+        qwen3_vl_path: str | None = None,
+        vision_weights_path: str | None = None,
+        fusion_dim: int = 256,
+        fusion_layers: int = 8,
+        fusion_heads: int = 8,
+        fusion_mlp_ratio: float = 4.0,
+        fusion_dropout: float = 0.1,
+        hl_sigma: float = 1.0,
+        use_language: bool | None = None,
+        num_tasks: int = 32,
+        num_task_tokens: int = 4,
+        use_state: bool = False,
+        state_dim: int = 26,
+        state_hidden_dim: int = 256,
+        state_dropout: float = 0.8,
+        image_size: int | list[int] | tuple[int, int] | None = None,
         **kwargs,
     ):
         # Accept and ignore legacy parameters for checkpoint compatibility
@@ -260,3 +279,23 @@ class ValueCriticConfig(VLMBaseConfig):
         self.siglip_path = siglip_path or ""
         self.gemma3_path = gemma3_path or ""
         self.value_dropout = value_dropout
+        self.backbone_type = backbone_type
+        self.qwen3_vl_path = qwen3_vl_path or ""
+        self.vision_weights_path = vision_weights_path or ""
+        self.fusion_dim = int(fusion_dim)
+        self.fusion_layers = int(fusion_layers)
+        self.fusion_heads = int(fusion_heads)
+        self.fusion_mlp_ratio = float(fusion_mlp_ratio)
+        self.fusion_dropout = float(fusion_dropout)
+        self.hl_sigma = float(hl_sigma)
+        if use_language is None:
+            self.use_language = backbone_type != "qwen3_vl"
+        else:
+            self.use_language = bool(use_language)
+        self.num_tasks = int(num_tasks)
+        self.num_task_tokens = int(num_task_tokens)
+        self.use_state = bool(use_state)
+        self.state_dim = int(state_dim)
+        self.state_hidden_dim = int(state_hidden_dim)
+        self.state_dropout = float(state_dropout)
+        self.image_size = image_size

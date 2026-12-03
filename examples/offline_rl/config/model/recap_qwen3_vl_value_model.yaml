@@ -1,0 +1,46 @@
+model_type: "recap_value_model"
+backbone_type: "qwen3_vl"
+
+precision: bf16
+is_lora: false
+
+# Pretrained Qwen3-VL-4B ViT config & weights (selective loader reads ViT only; drops unused DeepStack & LLM).
+# Optionally set vision_weights_path to a standalone compatible vision .safetensors (e.g. lingbot_vla_v2_vision).
+qwen3_vl_path: ${oc.env:QWEN3_VL_PATH,/mnt/cpfs/heping/checkpoints/Qwen3-VL-4B-Instruct}
+vision_weights_path: null
+
+# Lightweight bidirectional cross-view fusion Transformer (~7M params; replaces 4L 520M LLM)
+fusion_dim: 256
+fusion_layers: 8
+fusion_heads: 8
+fusion_mlp_ratio: 4.0
+fusion_dropout: 0.1
+
+# High-res 4:3 input matching 640x480 cameras (must be multiples of 32 = patch 16 * merge 2).
+# [384, 512] -> 192 tokens/cam (576 total across 3 views); [480, 640] -> 300 tokens/cam (900 total).
+image_size: [384, 512]
+
+# Closed-set task conditioning via learned task_id embeddings (no language / tokenizer).
+use_language: false
+num_tasks: 32
+num_task_tokens: 4
+
+# Optional proprioception with strong modality dropout to prevent joint-state memorization.
+use_state: true
+state_dim: 16
+state_hidden_dim: 256
+state_dropout: 0.8
+
+# Single 201-bin categorical value head trained with HL-Gauss (sigma=1.0 bin) cross-entropy
+num_bins: 201
+v_min: -1.0
+v_max: 0.0
+hl_sigma: 1.0
+value_dropout: 0.1
+
+action_dim: 32
+action_horizon: 1
+freeze_vision_encoder: false
+freeze_vlm: false
+stop_gradient_to_vlm: false
+attention_implementation: "sdpa"

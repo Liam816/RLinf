@@ -50,8 +50,8 @@ def _strip_model_prefix(state_dict: dict, model) -> dict:
     return state_dict
 
 
-def get_model(cfg: DictConfig, torch_dtype=None) -> ValueCriticModel:
-    """Build a ValueCriticModel.
+def get_model(cfg: DictConfig, torch_dtype=None) -> torch.nn.Module:
+    """Build a ReCap value model with the configured backbone.
 
     Args:
         cfg: Hydra model config. Expected keys:
@@ -64,7 +64,7 @@ def get_model(cfg: DictConfig, torch_dtype=None) -> ValueCriticModel:
         torch_dtype: unused, kept for interface compat.
 
     Returns:
-        ValueCriticModel instance.
+        A SigLIP/Gemma or Qwen3-VL value model.
     """
     vlm_kwargs = {}
 
@@ -102,10 +102,43 @@ def get_model(cfg: DictConfig, torch_dtype=None) -> ValueCriticModel:
         "value_dropout": getattr(cfg, "value_dropout", 0.0),
     }
 
-    config = ValueCriticConfig(**critic_kwargs, **vlm_kwargs)
+    backbone_type = cfg.get("backbone_type", "siglip_gemma3")
+    if backbone_type == "qwen3_vl":
+        from .qwen3_vl_critic import Qwen3VLValueCriticModel
 
-    model = ValueCriticModel(config)
-    logger.info("Created ValueCriticModel (V function)")
+        for key in (
+            "qwen3_vl_path",
+            "vision_weights_path",
+            "fusion_dim",
+            "fusion_layers",
+            "fusion_heads",
+            "fusion_mlp_ratio",
+            "fusion_dropout",
+            "hl_sigma",
+            "use_language",
+            "num_tasks",
+            "num_task_tokens",
+            "use_state",
+            "state_dim",
+            "state_hidden_dim",
+            "state_dropout",
+            "attention_implementation",
+        ):
+            _set(key)
+        if cfg.get("image_size") is not None:
+            size = cfg.image_size
+            vlm_kwargs["image_size"] = size if isinstance(size, int) else list(size)
+        model_cls = Qwen3VLValueCriticModel
+    elif backbone_type == "siglip_gemma3":
+        model_cls = ValueCriticModel
+    else:
+        raise ValueError(f"Unsupported ReCap backbone: {backbone_type!r}")
+
+    config = ValueCriticConfig(
+        backbone_type=backbone_type, **critic_kwargs, **vlm_kwargs
+    )
+    model = model_cls(config)
+    logger.info("Created %s", model_cls.__name__)
 
     model_path = getattr(cfg, "model_path", None)
 
