@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import json
 import pickle
+from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import numpy as np
 
-from rlinf.data.storage.kvdb import decode_kvdb_video_frame, scan_kvdb
+from rlinf.data.storage.kvdb import BoundedKVDBValue, decode_kvdb_video_frame, scan_kvdb
 
 from .episodes import Episode, EpisodeDataLoader
 
@@ -128,3 +130,28 @@ class AtomKVDBLoader(EpisodeDataLoader):
             "actions": episode.actions[frame_index].copy(),
             "task_id": self.task_id,
         }
+
+    def iter_images(self, episode_index: int) -> Iterator[dict[str, np.ndarray]]:
+        """Decode each video once and reject frames out of sync with the labels."""
+        import av
+
+        with ExitStack() as stack:
+            source = stack.enter_context(self.video_path.open("rb"))
+            decoders = {}
+            for camera, name in _CAMERAS.items():
+                ref = self.index[f"{camera}/{episode_index:04d}"]
+                view = stack.enter_context(BoundedKVDBValue(source.fileno(), ref))
+                container = stack.enter_context(av.open(view, format="mp4"))
+                container.streams.video[0].codec_context.thread_count = 1
+                decoders[name] = container.decode(video=0)
+
+            for index, frames in enumerate(zip(*decoders.values(), strict=True)):
+                images = {}
+                for name, frame in zip(decoders, frames, strict=True):
+                    if frame.pts is None or abs(frame.time * self.fps - index) >= 0.5:
+                        raise ValueError(
+                            f"Episode {episode_index}, {name}: expected frame {index} "
+                            f"at {self.fps} fps, got timestamp {frame.time}"
+                        )
+                    images[name] = frame.to_ndarray(format="rgb24")
+                yield images

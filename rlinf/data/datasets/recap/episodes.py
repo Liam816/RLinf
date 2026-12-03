@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +53,11 @@ class EpisodeDataLoader(ABC):
     @abstractmethod
     def read_frame(self, episode_index: int, frame_index: int) -> dict[str, Any]:
         """Load one observation and its action on demand."""
+
+    def iter_images(self, episode_index: int) -> Iterator[dict[str, np.ndarray]]:
+        """Stream RGB views in frame order for offline replay and inspection."""
+        for index in range(len(self.episodes[episode_index])):
+            yield self.read_frame(episode_index, index)["images"]
 
 
 class EpisodeTarget(ABC):
