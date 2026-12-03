@@ -21,6 +21,7 @@ via supervised fine-tuning with FSDP.
 This module is self-contained and does NOT share code with fsdp_sft_worker.py.
 """
 
+import json
 import os
 from pathlib import Path
 
@@ -72,17 +73,18 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
 
     @staticmethod
     def _compute_spearman(values_a: np.ndarray, values_b: np.ndarray) -> float:
-        """Compute Spearman correlation with simple rank-based Pearson."""
+        """Compute Spearman correlation with average ranks for tied returns."""
         if len(values_a) < 2 or len(values_b) < 2:
             return 0.0
 
-        rank_a = np.empty_like(values_a, dtype=np.float64)
-        rank_b = np.empty_like(values_b, dtype=np.float64)
-        order_a = np.argsort(values_a, kind="mergesort")
-        order_b = np.argsort(values_b, kind="mergesort")
-        rank_a[order_a] = np.arange(len(values_a), dtype=np.float64)
-        rank_b[order_b] = np.arange(len(values_b), dtype=np.float64)
+        def average_ranks(values: np.ndarray) -> np.ndarray:
+            _, inverse, counts = np.unique(
+                values, return_inverse=True, return_counts=True
+            )
+            return (np.cumsum(counts) - (counts + 1) / 2)[inverse]
 
+        rank_a = average_ranks(values_a)
+        rank_b = average_ranks(values_b)
         rank_a -= rank_a.mean()
         rank_b -= rank_b.mean()
         denom = np.linalg.norm(rank_a) * np.linalg.norm(rank_b)
@@ -130,6 +132,30 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
         if not valid_arrays:
             return None
         return np.concatenate(valid_arrays, axis=0)
+
+    @classmethod
+    def _frame_metrics(
+        cls, rows: np.ndarray, expected_count: int
+    ) -> tuple[np.ndarray, dict[str, float]]:
+        """Remove distributed sampler padding before scoring the complete split."""
+        _, indices = np.unique(rows[:, :2], axis=0, return_index=True)
+        if len(indices) != expected_count:
+            raise ValueError(
+                f"Expected {expected_count} unique frames, got {len(indices)}"
+            )
+        rows = rows[indices]
+        predicted, target = rows[:, 2], rows[:, 3]
+        if not np.isfinite(rows).all():
+            raise ValueError("Non-finite predictions or labels during evaluation")
+        residual = predicted - target
+        return rows, {
+            "expected_value_mae": float(np.abs(residual).mean()),
+            "value_rmse": float(np.sqrt(np.square(residual).mean())),
+            "value_bias": float(residual.mean()),
+            "value_spearman": cls._compute_spearman(predicted, target),
+            "frame_count": float(len(rows)),
+            "episode_count": float(len(np.unique(rows[:, 0]))),
+        }
 
     def build_dataloader(self):
         """Build dataloader from ``data.train_data_paths`` list."""
@@ -523,6 +549,15 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                         else result.mae
                     )
                 if result.predicted_values is not None and target_values is not None:
+                    metrics["expected_value_mae"] = (
+                        (
+                            result.predicted_values.detach().float().view(-1)
+                            - target_values.view(-1)
+                        )
+                        .abs()
+                        .mean()
+                        .item()
+                    )
                     metrics.update(
                         self._compute_value_spearman(
                             result.predicted_values,
@@ -587,6 +622,7 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                     batch_metrics: list[dict[str, float]] = []
                     pred_batches: list[np.ndarray] = []
                     target_batches: list[np.ndarray] = []
+                    frame_batches: list[np.ndarray] = []
                     for batch in loader:
                         obs, target_values, _ = self._prepare_input(batch)
 
@@ -642,6 +678,12 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                             target_batches.append(
                                 target_values.detach().float().view(-1).cpu().numpy()
                             )
+                            if "episode_index" in batch and "frame_index" in batch:
+                                frame_batches.append(
+                                    np.column_stack(
+                                        (batch["episode_index"], batch["frame_index"])
+                                    )
+                                )
                         metrics["loss"] = loss.detach().item()
                         if target_values is not None:
                             metrics["target_value_mean"] = (
@@ -660,7 +702,36 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                         all_dataset_metrics[ds_name] = {
                             k: sum(v) / len(v) for k, v in agg.items()
                         }
-                        if pred_batches and target_batches:
+                        if frame_batches:
+                            rows = self._gather_eval_array(
+                                np.column_stack(
+                                    (
+                                        np.concatenate(frame_batches),
+                                        np.concatenate(pred_batches),
+                                        np.concatenate(target_batches),
+                                    )
+                                )
+                            )
+                            rows, exact = self._frame_metrics(rows, len(loader.dataset))
+                            all_dataset_metrics[ds_name].update(exact)
+                            if self._rank == 0:
+                                out = (
+                                    Path(self.cfg.runner.logger.log_path)
+                                    / "eval"
+                                    / f"step_{self.global_step + 1}"
+                                )
+                                out.mkdir(parents=True, exist_ok=True)
+                                np.savez_compressed(
+                                    out / f"{ds_name}.npz",
+                                    episode=rows[:, 0].astype(np.int64),
+                                    frame=rows[:, 1].astype(np.int64),
+                                    prediction=rows[:, 2],
+                                    target=rows[:, 3],
+                                )
+                                (out / f"{ds_name}.json").write_text(
+                                    json.dumps(exact, indent=2) + "\n"
+                                )
+                        elif pred_batches and target_batches:
                             gathered_pred = self._gather_eval_array(
                                 np.concatenate(pred_batches, axis=0)
                             )

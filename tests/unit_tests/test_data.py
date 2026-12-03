@@ -6781,6 +6781,27 @@ def test_recap_episode_split_and_replaceable_targets():
         split_episodes(source, lambda episode: np.full(len(episode), np.nan), 150)
 
 
+def test_recap_episode_metrics_exclude_distributed_padding():
+    from rlinf.workers.sft.fsdp_value_sft_worker import FSDPValueSftWorker
+
+    rows = np.asarray(
+        [
+            [150, 0, -0.5, -1.0],
+            [150, 1, 0.0, 0.0],
+            [151, 0, 0.0, 0.0],
+            [150, 0, -0.5, -1.0],
+        ]
+    )
+    frames, scores = FSDPValueSftWorker._frame_metrics(rows, 3)
+    assert len(frames) == 3
+    assert scores["episode_count"] == 2
+    assert scores["expected_value_mae"] == pytest.approx(0.5 / 3)
+    assert scores["value_rmse"] == pytest.approx(np.sqrt(0.25 / 3))
+    assert scores["value_spearman"] == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="unique frames"):
+        FSDPValueSftWorker._frame_metrics(rows, 4)
+
+
 def test_recap_episode_kvdb_rejects_label_misalignment():
     from rlinf.data.datasets.recap.atom_kvdb import AtomKVDBLoader
 
