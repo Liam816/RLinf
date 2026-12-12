@@ -75,6 +75,7 @@ from rlinf.algorithms.offline.process.mixture_config import (
     read_mixture_config,
     write_mixture_config,
 )
+from rlinf.algorithms.offline.process.recap import ReCapAdvantage
 from rlinf.data.datasets.recap.utils import (
     decode_image_struct_batch,
     load_return_stats_from_dataset,
@@ -504,15 +505,13 @@ def compute_advantages_for_dataset(
         logger.info(f"  Using global return_range: [{ret_min}, {ret_max}]")
         logger.info(f"  Using batch inference with batch_size: {batch_size}")
 
-    # Maps [ret_min, ret_max] -> [-1, 0]
-    ret_range = ret_max - ret_min
-
-    def normalize(x):
-        if ret_range <= 0:
-            return -0.5
-        return (x - ret_min) / ret_range - 1.0
-
-    gamma_powers = np.array([gamma**i for i in range(action_horizon)], dtype=np.float64)
+    score = ReCapAdvantage(
+        lookahead_step=action_horizon,
+        gamma=gamma,
+        return_min=ret_min,
+        return_max=ret_max,
+        discount_next_value=discount_next_value,
+    )
 
     max_samples = cfg.advantage.get("max_samples", None)
     total_samples = (
@@ -774,58 +773,27 @@ def compute_advantages_for_dataset(
 
         ep_end = int(ep_ends.get(ep_idx, gidx + 1))
         ep_end = max(ep_end, gidx + 1)
-        next_gidx = gidx + action_horizon
-        is_next_pad = next_gidx >= ep_end
-        num_valid = min(action_horizon, ep_end - gidx)
-
+        step = score(
+            v_values,
+            meta_return,
+            meta_reward,
+            index=i,
+            episode_end=ep_end - shard_start,
+        )
         v_curr = float(v_values[i])
-        if is_next_pad:
-            v_next = 0.0
-            next_local_idx = None
-        else:
-            next_local_idx = next_gidx - shard_start
-            if next_local_idx < 0 or next_local_idx >= extended_size:
-                raise RuntimeError(
-                    "next_local_idx out of range: "
-                    f"{next_local_idx}, extended_size={extended_size}, "
-                    f"gidx={gidx}, next_gidx={next_gidx}"
-                )
-            v_next = float(v_values[next_local_idx])
-
-        if abs(gamma - 1.0) < 1e-8:
-            if is_next_pad:
-                reward_sum_raw = true_return
-            else:
-                reward_sum_raw = true_return - float(meta_return[next_local_idx])
-        else:
-            reward_slice = meta_reward[i : i + num_valid]
-            if len(reward_slice) != num_valid:
-                raise RuntimeError(
-                    f"Invalid reward slice size {len(reward_slice)} for num_valid={num_valid}"
-                )
-            if np.isnan(reward_slice).any():
-                raise ValueError(
-                    "Reward values are required when gamma != 1.0, but missing reward was found."
-                )
-            reward_sum_raw = float(np.sum(gamma_powers[:num_valid] * reward_slice))
-
-        reward_sum = normalize(reward_sum_raw)
-        gamma_k = gamma**num_valid if discount_next_value else 1.0
-        advantage = reward_sum + gamma_k * v_next - v_curr
-
         v_curr_stats.update(v_curr)
-        v_next_stats.update(v_next)
-        reward_sum_raw_stats.update(reward_sum_raw)
+        v_next_stats.update(step.value_next)
+        reward_sum_raw_stats.update(step.reward_sum_raw)
 
         results["episode_index"].append(ep_idx)
         results["frame_index"].append(frame_idx)
-        results["advantage"].append(advantage)
+        results["advantage"].append(step.advantage)
         results["return"].append(true_return)
         results["value_current"].append(v_curr)
-        results["value_next"].append(v_next)
-        results["reward_sum"].append(reward_sum)
-        results["reward_sum_raw"].append(reward_sum_raw)
-        results["num_valid_rewards"].append(num_valid)
+        results["value_next"].append(step.value_next)
+        results["reward_sum"].append(step.reward_sum)
+        results["reward_sum_raw"].append(step.reward_sum_raw)
+        results["num_valid_rewards"].append(step.num_valid_rewards)
 
         if (i + 1) % flush_every_samples == 0:
             flush_results_to_disk()
