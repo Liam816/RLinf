@@ -105,6 +105,7 @@ function selectEpisode(ep) {
   document.body.classList.remove("drawerOpen");
   if (!ep || (ep === episode && ready)) return;
   video.pause();
+  playing(false);
   ready = false;
   waitingFor = null;
   if (focused !== -1) focusView(-1);
@@ -120,8 +121,8 @@ function selectEpisode(ep) {
   el("duration").textContent = seconds(last);
   el("last").textContent = "/ " + last;
   el("peak").title = "第 " + ep.peak + " 帧 · 绝对误差 " + fmt(delta(ep, ep.peak)) + " (M)";
-  document.title = "Episode " + ep.id + " · Value 校验 · RLinf";
-  history.replaceState(null, "", "#episode=" + ep.id);
+  document.title = "Episode " + ep.id + " · " + el("splitTitle").textContent + " · RLinf";
+  history.replaceState(null, "", positionHash(0));
   highlight();
   setupAdvantage(ep);
   renderChart();
@@ -131,12 +132,80 @@ function selectEpisode(ep) {
   video.playbackRate = Number(el("speed").value);
 }
 
+const splitButtons = [...el("splitPicker").querySelectorAll("button")];
+const runs = new Map(), positions = new Map();
+let requestId = 0;
+
+function positionHash(frame) {
+  const key = run.split === "train" ? "split=train&" : "";
+  return "#" + key + "episode=" + episode.id + (frame ? "&frame=" + frame : "");
+}
+
+function renderRun(data) {
+  run = data;
+  const train = run.split === "train";
+  el("splitPicker").hidden = !run.available_splits.includes("train");
+  for (const button of splitButtons) {
+    button.setAttribute("aria-pressed", button.dataset.split === run.split);
+  }
+  el("splitTitle").textContent = train ? "训练轨迹" : "测试轨迹";
+  el("maeLabel").textContent = train ? "训练集 MAE" : "测试集 MAE";
+  el("model").textContent = run.model.replace(/-Instruct$/, "");
+  el("model").title = run.experiment + " / " + run.model;
+  el("stepLabel").textContent = "Step " + run.step.toLocaleString("en-US");
+  el("total").textContent = run.episodes.length;
+  el("overall").textContent = fmt(run.mae);
+  el("frameTotal").textContent = run.episodes.length + " 条轨迹 · " + run.frames.toLocaleString("en-US") + " 帧";
+  cameras.forEach(({node},i) => { node.title = cameraNames[i] + " · " + run.cameras[i]; });
+  episode = null;
+  el("episodes").scrollTop = 0;
+  renderList();
+}
+
+async function showSplit(name, position) {
+  const id = ++requestId;
+  for (const button of splitButtons) button.removeAttribute("aria-busy");
+  if (run?.split !== name) {
+    video.pause();
+    const button = splitButtons.find(b => b.dataset.split === name);
+    if (!runs.has(name)) {
+      button.setAttribute("aria-busy", "true");
+      status(name === "train" ? "正在读取训练集预测…" : "正在读取测试集预测…");
+      try {
+        const response = await fetch("/api/replay?split=" + name);
+        if (!response.ok) throw new Error("无法读取所选数据集");
+        // A running test-only server can serve updated static assets before it restarts.
+        const data = {split: "test", available_splits: ["test"], ...await response.json()};
+        if (data.split !== name) throw new Error("所选数据集尚未提供评估结果");
+        if (id !== requestId) return;
+        runs.set(name, data);
+      } catch (err) {
+        if (id === requestId) status("加载失败，请检查回放服务。" + err.message, true);
+        return;
+      } finally {
+        if (id === requestId) button.removeAttribute("aria-busy");
+      }
+    }
+    if (episode) positions.set(run.split, {id: episode.id, frame: waitingFor ?? current});
+    renderRun(runs.get(name));
+  } else if (!position) {
+    if (ready) status("");
+    return;
+  }
+  const dest = position ?? positions.get(name);
+  const selected = order.find(ep => ep.id === dest?.id);
+  selectEpisode(selected || order[0]);
+  if (selected && dest.frame) jump(dest.frame);
+  else if (current || waitingFor !== null) jump(0);
+}
+
 function openPosition() {
   const params = new URLSearchParams(location.hash.slice(1));
-  const selected = order.find(ep => String(ep.id) === params.get("episode"));
-  selectEpisode(selected || order[0]);
-  if (params.has("frame") && selected) jump(Number(params.get("frame")));
-  else if (current || waitingFor !== null) jump(0);
+  const name = params.get("split") === "train" ? "train" : "test";
+  showSplit(name, {
+    id: params.has("episode") ? Number(params.get("episode")) : null,
+    frame: Number(params.get("frame")),
+  });
 }
 
 // Save only settled positions so scrubbing does not flood the history API.
@@ -145,7 +214,7 @@ function savePosition() {
   clearTimeout(positionTimer);
   positionTimer = setTimeout(() => {
     if (ready && video.paused && !video.seeking && waitingFor === null) {
-      const hash = "#episode=" + episode.id + (current ? "&frame=" + current : "");
+      const hash = positionHash(current);
       if (location.hash !== hash) history.replaceState(null, "", hash);
     }
   }, 150);
@@ -495,19 +564,8 @@ document.addEventListener("keydown", e => {
   if (action) { e.preventDefault(); el(action).click(); }
 });
 
-async function init() {
-  const response = await fetch("/api/replay");
-  if (!response.ok) throw new Error("无法读取测试结果");
-  run = await response.json();
-  el("model").textContent = run.model.replace(/-Instruct$/, "");
-  el("model").title = run.experiment + " / " + run.model;
-  el("stepLabel").textContent = "Step " + run.step.toLocaleString("en-US");
-  el("total").textContent = run.episodes.length;
-  el("overall").textContent = fmt(run.mae);
-  el("frameTotal").textContent = run.episodes.length + " 条轨迹 · " + run.frames.toLocaleString("en-US") + " 帧";
-  cameras.forEach(({node},i) => { node.title = cameraNames[i] + " · " + run.cameras[i]; });
-  renderList();
-  openPosition();
-  window.addEventListener("hashchange", openPosition);
+for (const button of splitButtons) {
+  button.onclick = () => showSplit(button.dataset.split);
 }
-init().catch(err => status("加载失败，请检查回放服务。" + err.message, true));
+window.addEventListener("hashchange", openPosition);
+openPosition();

@@ -34,6 +34,11 @@ svg {width:19px; height:19px; flex-shrink:0; fill:none; stroke:currentColor; str
 .brand {gap:9px; font:700 22px/1 system-ui,sans-serif; letter-spacing:-.055em}
 .brand svg {width:29px; height:26px; color:var(--green)}
 .product {font-weight:580; font-size:16px; padding-left:19px; border-left:1px solid var(--track); line-height:1.25}
+#splitPicker {display:flex; gap:2px; padding:3px; flex-shrink:0; border:1px solid var(--stroke); background:var(--bg); border-radius:8px}
+#splitPicker button {border-radius:5px; color:var(--sub); font:550 13px/1.3 system-ui,sans-serif; padding:6px 13px; white-space:nowrap}
+#splitPicker button:hover {color:var(--text); background:var(--control)}
+#splitPicker button[aria-pressed=true] {background:var(--selected); color:var(--green)}
+#splitPicker button[aria-busy=true] {cursor:progress; opacity:.7}
 .run {margin-left:auto; gap:8px; color:var(--sub); font-size:13px; min-width:0}
 .run svg {width:16px; height:16px}
 #model {overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
@@ -224,6 +229,7 @@ kbd {font:13px var(--mono); color:var(--sub); border:1px solid var(--track); bor
   :root {--gutter:10px}
   .run svg, #model, .help {display:none}
   .topbar {gap:10px; padding:0 10px}
+  #splitPicker button {font-size:12px; padding:6px 9px}
   .brand {font-size:19px; gap:6px}
   .brand svg {width:24px}
   .product {font-size:14px; padding-left:10px}
@@ -258,6 +264,10 @@ kbd {font:13px var(--mono); color:var(--sub); border:1px solid var(--track); bor
   .advHead h2, #advantage {font-size:14px}
 }
 @media (max-width:580px) {
+  :root:has(#splitPicker:not([hidden])) {--head:99px}
+  .topbar:has(#splitPicker:not([hidden])) {flex-wrap:wrap; padding-block:8px 10px; row-gap:7px}
+  #splitPicker {order:1; width:100%}
+  #splitPicker button {flex:1}
   .views:not(.focused) {grid-template-columns:1fr 1fr}
   .views:not(.focused) .view:first-of-type {grid-column:1/-1; aspect-ratio:4/3; max-height:32dvh}
   .heading {position:relative}

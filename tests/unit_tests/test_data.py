@@ -6937,7 +6937,7 @@ def test_recap_episode_replay_serves_only_test_clips(tmp_path):
     clip = tmp_path / "test.mp4"
     clip.write_bytes(bytes(range(64)))
     manifest = {"step": 4, "episodes": [{"id": 8}]}
-    with TestClient(create_app(manifest, {8: clip})) as client:
+    with TestClient(create_app({"test": manifest}, {8: clip})) as client:
         assert client.get("/").status_code == 200
         assert client.get("/api/replay").json() == manifest
         assert client.get("/media/7.mp4").status_code == 404

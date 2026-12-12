@@ -20,6 +20,8 @@ tensorboard/config.yaml, split.json and eval/step_<N>/test.npz:
     python -m examples.offline_rl.advantage_labeling.recap.process.serve_value_replay \
         --run-dir /path/to/run --step 4000 --port 18765
 
+Place train.npz beside test.npz to enable both evaluation splits. Each file
+contains the episode, frame, prediction and target arrays for its full split.
 The first launch uses the configured episode loader and PyAV to prepare a
 single H.264 clip per episode. The browser reads all views from the same
 decoded frame. Subsequent launches reuse the clips unless --refresh is set.
@@ -55,7 +57,7 @@ ADVANTAGE_CONFIG = (
 
 
 def read_predictions(path: Path, split: dict[str, Any]) -> list[dict[str, Any]]:
-    """Validate test membership and restore the exact source frame order."""
+    """Validate split membership and restore the exact source frame order."""
     with np.load(path, allow_pickle=False) as saved:
         episodes, frames, predicted, target = (
             saved[key] for key in ("episode", "frame", "prediction", "target")
@@ -69,7 +71,7 @@ def read_predictions(path: Path, split: dict[str, Any]) -> list[dict[str, Any]]:
         raise ValueError("Expected integer episode and frame IDs")
     expected = split["episode_ids"]
     if not expected or sorted(expected) != np.unique(episodes).tolist():
-        raise ValueError(f"Episode IDs in {path} disagree with the test split")
+        raise ValueError(f"Episode IDs in {path} disagree with the {path.stem} split")
 
     records = []
     for episode in expected:
@@ -182,12 +184,12 @@ def prepare_replay(
     fps: int | None,
     refresh: bool,
     advantage_lookahead_step: int | None = None,
-) -> tuple[dict[str, Any], dict[int, Path]]:
+) -> tuple[dict[str, dict[str, Any]], dict[int, Path]]:
     """Read the training configuration and cache video only for scored episodes."""
     from hydra.utils import instantiate
 
     cfg = OmegaConf.load(run / "tensorboard" / "config.yaml")
-    split = json.loads((run / "split.json").read_text())["test"]
+    splits = json.loads((run / "split.json").read_text())
     if step is None:
         steps = [
             int(p.parent.name[5:])
@@ -198,7 +200,13 @@ def prepare_replay(
             raise FileNotFoundError(f"No eval/step_*/test.npz found in {run}")
         step = max(steps)
     folder = run / "eval" / f"step_{step}"
-    records = read_predictions(folder / "test.npz", split)
+    available = ["test"]
+    if (folder / "train.npz").is_file():
+        available.append("train")
+        if set(splits["train"]["episode_ids"]).intersection(
+            splits["test"]["episode_ids"]
+        ):
+            raise ValueError("Train and test episode IDs must be disjoint")
     source_path = cfg.data.train_data_paths[0].dataset_path
     loader = instantiate(cfg.data.loader, dataset_path=source_path)
     rate = fps if fps is not None else getattr(loader, "fps", None)
@@ -224,44 +232,51 @@ def prepare_replay(
         if isinstance(target, ReCapTarget)
         else None
     )
-    videos = {}
-    for record in records:
-        episode = record["id"]
-        count = len(record["prediction"])
-        if (
-            not 0 <= episode < len(loader.episodes)
-            or len(loader.episodes[episode]) != count
-        ):
-            raise ValueError(
-                f"Episode {episode}: expected {count} source frames in {source_path}"
-            )
-        if score is not None:
-            record["advantage"] = score_episode(
-                record, loader.episodes[episode], target, score
-            )
-        clip = cache / f"{episode}-{count}.mp4"
-        if refresh or not clip.is_file():
-            get_logger().info(f"Preparing episode {episode} ({count} frames)")
-            encode_views(loader.iter_images(episode), cameras, clip, rate, count)
-        videos[episode] = clip
-
     model = cfg.actor.model
     model_path = model.get("qwen3_vl_path") or model.get("model_path")
-    return {
-        "experiment": cfg.runner.logger.experiment_name,
-        "model": Path(model_path).name if model_path else model.model_type,
-        "step": step,
-        "fps": rate,
-        "cameras": cameras,
-        "frames": split["frames"],
-        "mae": sum(row["mae"] * len(row["prediction"]) for row in records)
-        / split["frames"],
-        "advantage": asdict(score) if score is not None else None,
-        "episodes": records,
-    }, videos
+    videos = {}
+    manifests = {}
+    for name in available:
+        split = splits[name]
+        records = read_predictions(folder / f"{name}.npz", split)
+        for record in records:
+            episode = record["id"]
+            count = len(record["prediction"])
+            if (
+                not 0 <= episode < len(loader.episodes)
+                or len(loader.episodes[episode]) != count
+            ):
+                raise ValueError(
+                    f"Episode {episode}: expected {count} source frames in {source_path}"
+                )
+            if score is not None:
+                record["advantage"] = score_episode(
+                    record, loader.episodes[episode], target, score
+                )
+            clip = cache / f"{episode}-{count}.mp4"
+            if refresh or not clip.is_file():
+                get_logger().info(f"Preparing episode {episode} ({count} frames)")
+                encode_views(loader.iter_images(episode), cameras, clip, rate, count)
+            videos[episode] = clip
+
+        manifests[name] = {
+            "split": name,
+            "available_splits": available,
+            "experiment": cfg.runner.logger.experiment_name,
+            "model": Path(model_path).name if model_path else model.model_type,
+            "step": step,
+            "fps": rate,
+            "cameras": cameras,
+            "frames": split["frames"],
+            "mae": sum(row["mae"] * len(row["prediction"]) for row in records)
+            / split["frames"],
+            "advantage": asdict(score) if score is not None else None,
+            "episodes": records,
+        }
+    return manifests, videos
 
 
-def create_app(manifest: dict[str, Any], videos: dict[int, Path]) -> Any:
+def create_app(manifests: dict[str, dict[str, Any]], videos: dict[int, Path]) -> Any:
     """Serve just the viewer assets, saved predictions and allowlisted clips."""
     from starlette.applications import Starlette
     from starlette.exceptions import HTTPException
@@ -275,7 +290,10 @@ def create_app(manifest: dict[str, Any], videos: dict[int, Path]) -> Any:
         )
 
     async def data(request):
-        return JSONResponse(manifest, headers={"Cache-Control": "no-store"})
+        name = request.query_params.get("split", "test")
+        if name not in manifests:
+            raise HTTPException(404, "Evaluation split unavailable")
+        return JSONResponse(manifests[name], headers={"Cache-Control": "no-store"})
 
     async def video(request):
         clip = videos.get(request.path_params["episode"])
@@ -322,7 +340,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    manifest, videos = prepare_replay(
+    manifests, videos = prepare_replay(
         args.run_dir.resolve(),
         args.step,
         tuple(args.cameras),
@@ -334,7 +352,7 @@ def main() -> None:
         import uvicorn
 
         uvicorn.run(
-            create_app(manifest, videos),
+            create_app(manifests, videos),
             host="127.0.0.1",
             port=args.port,
             access_log=False,

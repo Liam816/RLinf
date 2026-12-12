@@ -27,22 +27,26 @@
     <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   </svg>
   <header class="topbar">
-    <button class="icon mobile" id="drawer" aria-label="选择测试轨迹"><svg><use href="#library"/></svg></button>
+    <button class="icon mobile" id="drawer" aria-label="选择轨迹"><svg><use href="#library"/></svg></button>
     <div class="brand"><svg viewBox="0 0 32 28" aria-hidden="true"><path class="solid" d="M0 25 11 3h6L6 25zm10 0L21 3h6L16 25zm10 0 6-12 6 12z"/></svg>RLinf</div>
     <div class="product">Value 校验</div>
+    <div id="splitPicker" role="group" aria-label="推理数据集" hidden>
+      <button data-split="train" aria-pressed="false" title="在训练集上评估">Test on Train</button>
+      <button data-split="test" aria-pressed="false" title="在测试集上评估">Test on Test</button>
+    </div>
     <div class="run"><svg><use href="#box"/></svg><span id="model"></span><span id="stepLabel"></span></div>
     <button class="icon help" id="help" title="快捷键 (?)" aria-label="快捷键"><svg><use href="#keys"/></svg></button>
   </header>
   <div class="workspace">
     <button id="scrim" aria-label="关闭轨迹列表"></button>
-    <aside aria-label="测试轨迹">
-      <div class="sideTitle"><h2>测试轨迹</h2><span id="total"></span>
+    <aside aria-labelledby="splitTitle">
+      <div class="sideTitle"><h2 id="splitTitle">测试轨迹</h2><span id="total"></span>
         <button id="sortButton" class="textButton" title="切换排序方式"><svg><use href="#sort"/></svg><span>按编号</span></button>
         <button class="mobile icon" id="closeDrawer" aria-label="关闭轨迹列表"><svg><use href="#close"/></svg></button>
       </div>
       <div class="listHead"><span>编号</span><span>Value 趋势</span><span>MAE</span></div>
       <nav id="episodes" aria-label="轨迹编号和平均绝对误差"></nav>
-      <div class="summary"><div><span>测试集 MAE</span><strong id="overall"></strong></div><small id="frameTotal"></small></div>
+      <div class="summary"><div><span id="maeLabel">测试集 MAE</span><strong id="overall"></strong></div><small id="frameTotal"></small></div>
     </aside>
     <main>
       <section class="heading">
@@ -67,7 +71,7 @@
               <span class="zoom"><svg><use href="#expand"/></svg></span>
             </button>
           </template>
-          <div class="loading" id="status" role="status">正在读取测试数据…</div>
+          <div class="loading" id="status" role="status">正在读取评估数据…</div>
         </div>
         <div class="playback">
           <input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="播放进度">
