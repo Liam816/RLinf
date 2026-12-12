@@ -6940,7 +6940,149 @@ def test_recap_episode_replay_serves_only_test_clips(tmp_path):
     with TestClient(create_app({"test": manifest}, {8: clip})) as client:
         assert client.get("/").status_code == 200
         assert client.get("/api/replay").json() == manifest
+        assert client.get("/api/replay?split=train").status_code == 404
         assert client.get("/media/7.mp4").status_code == 404
         response = client.get("/media/8.mp4", headers={"Range": "bytes=4-11"})
         assert response.status_code == 206
         assert response.content == bytes(range(4, 12))
+
+
+def _replay_source(dataset_path):
+    from rlinf.data.datasets.recap.episodes import EpisodeDataLoader
+
+    class Loader(EpisodeDataLoader):
+        episodes = (_value_episode(2), _value_episode(1))
+
+        def read_frame(self, episode_index, frame_index):
+            rgb = np.full((32, 32, 3), 80 * episode_index, dtype=np.uint8)
+            return {"images": dict.fromkeys(("a", "b", "c"), rgb)}
+
+    return Loader()
+
+
+def test_recap_episode_replay_keeps_splits_and_scores_separate(tmp_path):
+    pytest.importorskip("av")
+    pytest.importorskip("starlette")
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+
+    from examples.offline_rl.advantage_labeling.recap.process.serve_value_replay import (
+        create_app,
+        prepare_replay,
+    )
+
+    cfg = {
+        "data": {
+            "train_data_paths": [{"dataset_path": str(tmp_path)}],
+            "loader": {"_target_": f"{__name__}._replay_source"},
+            "target": {"_target_": "rlinf.data.datasets.recap.targets.ReCapTarget"},
+        },
+        "actor": {"model": {"model_type": "value"}},
+        "runner": {"logger": {"experiment_name": "replay"}},
+    }
+    (tmp_path / "tensorboard").mkdir()
+    OmegaConf.save(OmegaConf.create(cfg), tmp_path / "tensorboard/config.yaml")
+    splits = {
+        "train": {"episode_ids": [0], "frames": 2},
+        "test": {"episode_ids": [1], "frames": 1},
+    }
+    (tmp_path / "split.json").write_text(json.dumps(splits))
+    folder = tmp_path / "eval/step_4"
+    folder.mkdir(parents=True)
+    np.savez(
+        folder / "test.npz", episode=[1], frame=[0], prediction=[-0.25], target=[0]
+    )
+    args = (tmp_path, None, ("a", "b", "c"), 30, False)
+    test_only, clips = prepare_replay(*args)
+    assert test_only["test"]["available_splits"] == ["test"]
+    assert list(clips) == [1]
+
+    np.savez(
+        folder / "train.npz",
+        episode=[0, 0],
+        frame=[1, 0],
+        prediction=[0, -0.75],
+        target=[0, -1],
+    )
+    manifests, clips = prepare_replay(*args)
+    with TestClient(create_app(manifests, clips)) as client:
+        test = client.get("/api/replay").json()
+        assert test == client.get("/api/replay?split=test").json()
+        assert test["available_splits"] == ["test", "train"]
+        assert test["split"] == "test" and test["frames"] == 1
+        assert test["episodes"][0]["id"] == 1
+        assert test["mae"] == 0.25
+        train = client.get("/api/replay?split=train").json()
+        assert train["split"] == "train" and train["frames"] == 2
+        assert train["mae"] == 0.125
+        assert train["episodes"][0]["id"] == 0
+        assert train["episodes"][0]["advantage"] == [-0.25, 0]
+        assert client.get("/media/0.mp4").content == clips[0].read_bytes()
+        assert client.get("/media/1.mp4").content == clips[1].read_bytes()
+        assert client.get("/api/replay?split=other").status_code == 404
+
+    splits["train"]["episode_ids"] = [1]
+    (tmp_path / "split.json").write_text(json.dumps(splits))
+    with pytest.raises(ValueError, match="disjoint"):
+        prepare_replay(*args)
+
+
+def test_recap_episode_advantage_reuses_training_scale_and_stops_at_terminal():
+    from omegaconf import OmegaConf
+
+    from examples.offline_rl.advantage_labeling.recap.process.serve_value_replay import (
+        replay_advantage,
+        score_episode,
+    )
+    from rlinf.data.datasets.recap.targets import ReCapTarget
+
+    target = ReCapTarget(normalize=True, return_min=-10.0)
+    cfg = OmegaConf.create({"data": {"advantage_lookahead_step": 2}})
+    score = replay_advantage(cfg, target, None)
+    episode = _value_episode(4)
+    record = {
+        "id": 42,
+        "prediction": [-0.4, -0.3, -0.15, -0.06],
+        "target": target(episode).tolist(),
+    }
+    np.testing.assert_allclose(
+        score_episode(record, episode, target, score), [0.05, 0.04, 0.05, 0.06]
+    )
+    # The last observed value is still a valid bootstrap at index 1.
+    perfect = {**record, "prediction": record["target"]}
+    np.testing.assert_allclose(
+        score_episode(perfect, episode, target, score), 0.0, atol=2e-8
+    )
+    with pytest.raises(ValueError, match="disagree"):
+        score_episode({**record, "target": [0.0] * 4}, episode, target, score)
+    with pytest.raises(ValueError, match="lookahead"):
+        replay_advantage(cfg, target, 0)
+
+
+@pytest.mark.parametrize("discount, expected", [(True, 0.3), (False, 0.15)])
+def test_recap_episode_advantage_discount_and_failure(discount, expected):
+    from omegaconf import OmegaConf
+
+    from examples.offline_rl.advantage_labeling.recap.process.serve_value_replay import (
+        replay_advantage,
+    )
+    from rlinf.data.datasets.recap.targets import ReCapTarget
+
+    cfg = OmegaConf.create({"data": {}, "advantage": {"discount_next_value": discount}})
+    target = ReCapTarget(gamma=0.5, failure_reward=-4, normalize=True, return_min=-10)
+    score = replay_advantage(cfg, target, 2)
+    episode = _value_episode(3, success=False)
+    values = np.array([-0.5, -0.3, -0.2, 100.0])
+    returns, rewards = target.returns(episode), target.rewards(episode)
+    step = score(values, returns, rewards, index=0, episode_end=3)
+    assert step.reward_sum_raw == -1.5
+    assert step.advantage == pytest.approx(expected)
+    terminal = score(values, returns, rewards, index=1, episode_end=3)
+    assert terminal.reward_sum_raw == -3.0
+    assert terminal.value_next == 0.0
+    assert terminal.advantage == pytest.approx(0)
+    last = score(values, returns, rewards, index=2, episode_end=3)
+    assert last.num_valid_rewards == 1
+    assert last.advantage == pytest.approx(-0.2)
+    with pytest.raises(RuntimeError, match="prediction"):
+        score(values[:2], returns, rewards, index=0, episode_end=3)
