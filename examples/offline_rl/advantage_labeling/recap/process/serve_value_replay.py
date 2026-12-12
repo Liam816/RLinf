@@ -23,6 +23,8 @@ tensorboard/config.yaml, split.json and eval/step_<N>/test.npz:
 The first launch uses the configured episode loader and PyAV to prepare a
 single H.264 clip per episode. The browser reads all views from the same
 decoded frame. Subsequent launches reuse the clips unless --refresh is set.
+RECAP runs use the training reward scale and the lookahead from
+recap_compute_advantages.yaml unless --advantage-lookahead-step is supplied.
 The server binds to loopback for local access or SSH port forwarding.
 """
 
@@ -32,17 +34,24 @@ import argparse
 import hashlib
 import json
 from collections.abc import Iterator
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
+from rlinf.algorithms.offline.process.recap import ReCapAdvantage
+from rlinf.data.datasets.recap.episodes import Episode
+from rlinf.data.datasets.recap.targets import ReCapTarget
 from rlinf.utils.logging import get_logger
 
 CAMERAS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
 ASSETS = Path(__file__).with_name("value_replay")
+ADVANTAGE_CONFIG = (
+    Path(__file__).resolve().parents[3] / "config" / "recap_compute_advantages.yaml"
+)
 
 
 def read_predictions(path: Path, split: dict[str, Any]) -> list[dict[str, Any]]:
@@ -128,12 +137,51 @@ def encode_views(
         temp.replace(destination)
 
 
+def replay_advantage(
+    cfg: DictConfig, target: ReCapTarget, lookahead_step: int | None
+) -> ReCapAdvantage:
+    """Use the training reward scale and the offline labelling defaults."""
+    defaults = OmegaConf.load(ADVANTAGE_CONFIG)
+    if lookahead_step is None:
+        lookahead_step = cfg.data.get(
+            "advantage_lookahead_step", defaults.data.advantage_lookahead_step
+        )
+    return ReCapAdvantage(
+        lookahead_step=lookahead_step,
+        gamma=target.gamma,
+        return_min=target.return_min if target.normalize else None,
+        return_max=target.return_max,
+        discount_next_value=OmegaConf.select(
+            cfg,
+            "advantage.discount_next_value",
+            default=defaults.advantage.discount_next_value,
+        ),
+    )
+
+
+def score_episode(
+    record: dict[str, Any], episode: Episode, target: ReCapTarget, score: ReCapAdvantage
+) -> list[float]:
+    """Check the target against the saved GT before using the episode rewards."""
+    if not np.allclose(target(episode), record["target"], rtol=1e-6, atol=1e-7):
+        raise ValueError(
+            f"Episode {record['id']}: saved targets disagree with the RECAP training config"
+        )
+    values = np.asarray(record["prediction"], dtype=np.float64)
+    returns, rewards = target.returns(episode), target.rewards(episode)
+    return [
+        score(values, returns, rewards, index=i, episode_end=len(episode)).advantage
+        for i in range(len(episode))
+    ]
+
+
 def prepare_replay(
     run: Path,
     step: int | None,
     cameras: tuple[str, ...],
     fps: int | None,
     refresh: bool,
+    advantage_lookahead_step: int | None = None,
 ) -> tuple[dict[str, Any], dict[int, Path]]:
     """Read the training configuration and cache video only for scored episodes."""
     from hydra.utils import instantiate
@@ -170,6 +218,12 @@ def prepare_replay(
         sort_keys=True,
     )
     cache = folder / "replay_media" / hashlib.sha256(key.encode()).hexdigest()[:16]
+    target = instantiate(cfg.data.get("target"))
+    score = (
+        replay_advantage(cfg, target, advantage_lookahead_step)
+        if isinstance(target, ReCapTarget)
+        else None
+    )
     videos = {}
     for record in records:
         episode = record["id"]
@@ -180,6 +234,10 @@ def prepare_replay(
         ):
             raise ValueError(
                 f"Episode {episode}: expected {count} source frames in {source_path}"
+            )
+        if score is not None:
+            record["advantage"] = score_episode(
+                record, loader.episodes[episode], target, score
             )
         clip = cache / f"{episode}-{count}.mp4"
         if refresh or not clip.is_file():
@@ -198,6 +256,7 @@ def prepare_replay(
         "frames": split["frames"],
         "mae": sum(row["mae"] * len(row["prediction"]) for row in records)
         / split["frames"],
+        "advantage": asdict(score) if score is not None else None,
         "episodes": records,
     }, videos
 
@@ -249,6 +308,11 @@ def main() -> None:
     parser.add_argument(
         "--fps", type=int, help="Frame rate for loaders without an fps attribute"
     )
+    parser.add_argument(
+        "--advantage-lookahead-step",
+        type=int,
+        help="Override the RECAP advantage horizon in frames",
+    )
     parser.add_argument("--port", type=int, default=18765)
     parser.add_argument(
         "--refresh", action="store_true", help="Regenerate cached clips"
@@ -259,7 +323,12 @@ def main() -> None:
     args = parser.parse_args()
 
     manifest, videos = prepare_replay(
-        args.run_dir.resolve(), args.step, tuple(args.cameras), args.fps, args.refresh
+        args.run_dir.resolve(),
+        args.step,
+        tuple(args.cameras),
+        args.fps,
+        args.refresh,
+        args.advantage_lookahead_step,
     )
     if not args.prepare_only:
         import uvicorn

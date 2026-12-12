@@ -3,6 +3,7 @@
   --bg: #101216; --panel: #171a1f; --sidebar: #14171c; --stroke: #2c3037;
   --control: #23272e; --hover: #292f37; --text: #f3f5f7; --sub: #a3aab5;
   --quiet: #89929f; --green: #baf574; --blue: #78b9ff; --orange: #ffad74;
+  --positive: #59ddcb; --negative: #ff91a6;
   --deep: #13200c; --selected: #252f23; --dim: #080a0d; --overlay: #0d1116ce;
   --track: #3b414a; --grid: #2d323a; --shadow: #0005; --shade: #05060799;
   --mono: "SFMono-Regular", "Cascadia Mono", "Liberation Mono", monospace;
@@ -135,9 +136,27 @@ input::-webkit-inner-spin-button {appearance:none}
 .modes button {font-size:12px; padding:5px 13px; color:var(--sub); border-radius:4px}
 .modes button:hover {color:var(--text)}
 .modes button[aria-pressed=true] {color:var(--text); background:var(--hover)}
-#plot {flex:1; position:relative; min-height:168px; cursor:crosshair; touch-action:none; margin-top:8px; user-select:none}
-#graph {display:block; position:absolute; width:100%; height:100%; stroke-width:1; overflow:visible}
-#graph text {font:11.5px var(--mono); fill:var(--sub); stroke:none; letter-spacing:0}
+#plot {flex:1; display:flex; flex-direction:column; position:relative; min-height:168px; cursor:crosshair; touch-action:none; margin-top:8px; user-select:none}
+#plot.hasAdvantage {min-height:288px}
+#valuePlot, #advPlot {flex:1; min-height:0; position:relative}
+#advSection {flex:1.2; display:flex; flex-direction:column; min-height:0}
+.advHead {display:flex; align-items:center; gap:14px; border-top:1px solid var(--stroke); margin-top:6px; padding:8px 0 2px; cursor:default}
+.advHead h2 {font:600 15px/1.5 system-ui,sans-serif; letter-spacing:0}
+#advantage {font:600 15px var(--mono)}
+.positive {color:var(--positive)}
+.negative {color:var(--negative)}
+#advConfig {color:var(--sub); font:12px var(--mono)}
+.extremes {display:flex; gap:6px; margin-left:auto}
+.extremes button {padding:5px 8px; border:1px solid var(--stroke); color:var(--sub); font-size:12px; border-radius:5px}
+.extremes button:hover {background:var(--hover); border-color:var(--track)}
+.extremes span {font:12px var(--mono)}
+.advArea {fill:url(#advInk); stroke:none; opacity:.14}
+.advTrace {stroke:url(#advInk); stroke-width:1.8}
+.advZero {stroke:var(--quiet); stroke-width:1}
+#advCursor circle.positive {fill:var(--positive)}
+#advCursor circle.negative {fill:var(--negative)}
+#graph, #advGraph {display:block; position:absolute; width:100%; height:100%; stroke-width:1; overflow:visible}
+#graph text, #advGraph text {font:11.5px var(--mono); fill:var(--sub); stroke:none; letter-spacing:0}
 .gridLine {stroke:var(--grid)}
 .gridX {stroke-dasharray:3 6}
 .trace {stroke:var(--green); stroke-width:2}
@@ -145,13 +164,13 @@ input::-webkit-inner-spin-button {appearance:none}
 .diff {stroke:var(--orange); stroke-width:2}
 .band {fill:var(--green); opacity:.085; stroke:none}
 .area {fill:var(--orange); opacity:.1; stroke:none}
-#cursor line {stroke:var(--text); opacity:.72; stroke-dasharray:3 3}
-#cursor circle {stroke:var(--panel); stroke-width:2}
+#cursor line, #advCursor line {stroke:var(--text); opacity:.72; stroke-dasharray:3 3}
+#cursor circle, #advCursor circle {stroke:var(--panel); stroke-width:2}
 #cursor .truthDot {fill:var(--blue)}
 #cursor .traceDot {fill:var(--green)}
 #cursor .errorDot {fill:var(--orange)}
-#preview {stroke:var(--sub); opacity:.65}
-#tooltip {pointer-events:none; position:absolute; width:180px; top:6px; padding:9px 12px; background:var(--bg); border-radius:8px; border:1px solid var(--track); box-shadow:0 4px 20px var(--shadow); font-size:12px}
+#preview, #advPreview {stroke:var(--sub); opacity:.65}
+#tooltip {pointer-events:none; position:absolute; z-index:1; width:198px; top:6px; padding:9px 12px; background:var(--bg); border-radius:8px; border:1px solid var(--track); box-shadow:0 4px 20px var(--shadow); font-size:12px}
 #tooltip div {display:flex; align-items:baseline; justify-content:space-between; gap:6px}
 #tooltip span {font-family:var(--mono)}
 #tooltip div:first-child {color:var(--sub); margin-bottom:4px}
@@ -173,6 +192,7 @@ kbd {font:13px var(--mono); color:var(--sub); border:1px solid var(--track); bor
   .controls {margin-top:1px}
   .chartPanel {min-height:209px; padding-top:10px}
   #plot {min-height:148px}
+  #plot.hasAdvantage {min-height:253px}
 }
 @media (max-width:1180px) {
   :root {--side:215px; --gutter:16px}
@@ -232,6 +252,10 @@ kbd {font:13px var(--mono); color:var(--sub); border:1px solid var(--track); bor
   .legend b {font-size:12px}
   .legend i {width:10px}
   #plot {min-height:190px}
+  .advHead {gap:9px}
+  #advConfig {font-size:11px}
+  .extremes button {padding:4px 6px}
+  .advHead h2, #advantage {font-size:14px}
 }
 @media (max-width:580px) {
   .views:not(.focused) {grid-template-columns:1fr 1fr}
@@ -243,6 +267,11 @@ kbd {font:13px var(--mono); color:var(--sub); border:1px solid var(--track); bor
   .switcher {margin-right:auto}
   .frameReadout {order:4; margin:3px auto 0; justify-content:center; width:100%}
   .chartPanel {padding:10px}
+  #plot.hasAdvantage {min-height:335px}
+  .advHead {flex-wrap:wrap; gap:4px 9px}
+  #advConfig {margin-left:auto}
+  .extremes {width:100%; margin:0; justify-content:space-between}
+  .extremes button {border:none; padding:3px 0}
   .legend span {display:grid; grid-template-columns:auto 1fr; row-gap:0}
   .legend b {grid-column:1/-1; font-size:14px}
   .cameraLabel svg {display:none}

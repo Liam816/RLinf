@@ -103,7 +103,19 @@
           </div>
         </div>
         <div id="plot" role="group" aria-label="时间曲线，单击或拖动定位视频">
-          <svg id="graph" aria-hidden="true"></svg>
+          <div id="valuePlot"><svg id="graph" aria-hidden="true"></svg></div>
+          <section id="advSection" aria-label="逐帧 Advantage" hidden>
+            <div class="advHead">
+              <h2>Advantage</h2>
+              <b id="advantage">—</b>
+              <span id="advConfig"></span>
+              <div class="extremes">
+                <button id="advMin" aria-label="定位最低 Advantage">最低 <span></span></button>
+                <button id="advMax" aria-label="定位最高 Advantage">最高 <span></span></button>
+              </div>
+            </div>
+            <div id="advPlot"><svg id="advGraph" aria-hidden="true"></svg></div>
+          </section>
           <div id="tooltip" hidden></div>
         </div>
       </section>

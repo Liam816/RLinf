@@ -26,6 +26,8 @@ const create = (parent, tag, attrs, text) => {
   return node;
 };
 const fmt = v => v.toFixed(4);
+const signed = (v, digits = 6) => (v > 0 ? "+" : "") + v.toFixed(digits);
+const polarity = v => v > 0 ? "positive" : v < 0 ? "negative" : "";
 const seconds = i => (i / run.fps).toFixed(3);
 const clamp = i => Math.max(0, Math.min(last, Math.round(i)));
 const delta = (ep, i) => Math.abs(ep.prediction[i] - ep.target[i]);
@@ -121,6 +123,7 @@ function selectEpisode(ep) {
   document.title = "Episode " + ep.id + " · Value 校验 · RLinf";
   history.replaceState(null, "", "#episode=" + ep.id);
   highlight();
+  setupAdvantage(ep);
   renderChart();
   updateReadout(0);
   video.src = "/media/" + ep.id + ".mp4";
@@ -148,11 +151,59 @@ function savePosition() {
   }, 150);
 }
 
+function setupAdvantage(ep) {
+  const scores = ep.advantage;
+  el("advSection").hidden = !scores;
+  plot.classList.toggle("hasAdvantage", !!scores);
+  if (!scores) return;
+  const config = run.advantage;
+  el("advConfig").textContent = "RECAP · N=" + config.lookahead_step + " · γ=" + config.gamma;
+  el("advConfig").title = "前看 " + config.lookahead_step + " 帧，跨过轨迹终点时后续 Value 取 0";
+  for (const [id, value] of [["advMin", Math.min(...scores)], ["advMax", Math.max(...scores)]]) {
+    const button = el(id), label = button.querySelector("span");
+    const index = scores.indexOf(value);
+    label.textContent = signed(value, 4);
+    label.className = polarity(value);
+    button.title = "第 " + index + " 帧 · " + seconds(index) + " s";
+    button.onclick = () => jump(index);
+  }
+}
+
+function drawAdvantage(x, left, right, width) {
+  const svg = el("advGraph"), height = el("advPlot").clientHeight;
+  const scores = episode.advantage;
+  const top = 11, bottom = height - 25;
+  const max = Math.max(...scores.map(Math.abs)) || 0.01;
+  const unit = 10 ** Math.floor(Math.log10(max));
+  const bound = Math.ceil(max / unit) * unit;
+  const y = v => top + (bottom - top) * (1 - v / bound) / 2;
+  svg.replaceChildren();
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+  const gradient = create(create(svg, "defs", {}), "linearGradient", {
+    id:"advInk", gradientUnits:"userSpaceOnUse", x1:0, x2:0, y1:top, y2:bottom,
+  });
+  create(gradient, "stop", {offset:"50%", "stop-color":"var(--positive)"});
+  create(gradient, "stop", {offset:"50%", "stop-color":"var(--negative)"});
+  for (const v of [bound, 0, -bound]) {
+    const label = v === 0 ? "0" : Number(v.toPrecision(2)).toString();
+    create(svg, "line", {class:v === 0 ? "advZero" : "gridLine", x1:left, x2:right, y1:y(v), y2:y(v)});
+    create(svg, "text", {x:left - 10, y:y(v) + 4, "text-anchor":"end"}, label);
+  }
+  const points = series(scores, x, y);
+  create(svg, "polygon", {class:"advArea", points:left + "," + y(0) + " " + points + " " + x(last) + "," + y(0)});
+  create(svg, "polyline", {class:"advTrace", points});
+  create(svg, "line", {id:"advPreview", y1:top, y2:bottom, visibility:"hidden"});
+  const cursor = create(svg, "g", {id:"advCursor"});
+  create(cursor, "line", {x1:0, x2:0, y1:top, y2:bottom});
+  create(cursor, "circle", {cx:0, r:4.5});
+  return {svg, top, bottom, height, y, cursor};
+}
+
 function renderChart() {
   if (!episode) return;
-  const width = plot.clientWidth, height = plot.clientHeight;
+  const width = plot.clientWidth, height = el("valuePlot").clientHeight;
   if (width < 100 || height < 70) return;
-  const left = 50, right = width - 19, top = 12, bottom = height - 29;
+  const left = 50, right = width - 19, top = 12, bottom = height - (episode.advantage ? 10 : 29);
   const predicted = episode.prediction, truth = episode.target;
   const errors = predicted.map((v, i) => Math.abs(v - truth[i]));
   const minimum = errorMode ? 0 : Math.min(0, ...predicted, ...truth);
@@ -162,7 +213,8 @@ function renderChart() {
   const x = i => left + (right - left) * i / Math.max(1, last);
   const y = v => top + (bottom - top) * (high - v) / (high - low || 1);
   const sx = v => x(v * run.fps);
-  chart = {left, right, top, bottom, x, y};
+  const adv = episode.advantage ? drawAdvantage(x, left, right, width) : null;
+  chart = {left, right, top, bottom, x, y, adv};
   graph.replaceChildren();
   graph.setAttribute("viewBox", "0 0 " + width + " " + height);
   tip.hidden = true;
@@ -171,14 +223,16 @@ function renderChart() {
     create(graph, "line", {class:"gridLine", x1:left, x2:right, y1:y(v), y2:y(v)});
     create(graph, "text", {x:left - 10, y:y(v) + 4, "text-anchor":"end"}, label);
   }
+  const timeAxis = adv ? adv.svg : graph, axisY = (adv ? adv.height : height) - 7;
   const end = last / run.fps;
   const tick = niceTick(end / Math.max(2, Math.floor((right - left) / 95)));
   for (let t = 0; t <= end; t += tick) {
     if (t > 0 && right - sx(t) < 55) break;
     create(graph, "line", {class:"gridLine gridX", x1:sx(t), x2:sx(t), y1:top, y2:bottom});
-    create(graph, "text", {x:sx(t), y:height - 7, "text-anchor":"middle"}, Number(t.toFixed(3)) + "s");
+    if (adv) create(adv.svg, "line", {class:"gridLine gridX", x1:sx(t), x2:sx(t), y1:adv.top, y2:adv.bottom});
+    create(timeAxis, "text", {x:sx(t), y:axisY, "text-anchor":"middle"}, Number(t.toFixed(3)) + "s");
   }
-  if (last) create(graph, "text", {x:right + 9, y:height - 7, "text-anchor":"end"}, end.toFixed(2) + "s");
+  if (last) create(timeAxis, "text", {x:right + 9, y:axisY, "text-anchor":"end"}, end.toFixed(2) + "s");
   if (errorMode) {
     const path = series(errors, x, y);
     create(graph,"polygon",{class:"area", points:left + "," + bottom + " " + path + " " + right + "," + bottom});
@@ -206,7 +260,15 @@ function niceTick(raw) {
 function moveCursor(i) {
   if (!chart) return;
   const cursor = el("cursor");
-  cursor.setAttribute("transform", "translate(" + chart.x(i) + " 0)");
+  const position = "translate(" + chart.x(i) + " 0)";
+  cursor.setAttribute("transform", position);
+  if (chart.adv) {
+    const value = episode.advantage[i];
+    const dot = chart.adv.cursor.lastElementChild;
+    chart.adv.cursor.setAttribute("transform", position);
+    dot.setAttribute("cy", chart.adv.y(value));
+    dot.setAttribute("class", polarity(value));
+  }
   cursor.children[1].setAttribute("cy", chart.y(errorMode ? delta(episode,i) : episode.prediction[i]));
   if (!errorMode) cursor.children[2].setAttribute("cy", chart.y(episode.target[i]));
 }
@@ -220,6 +282,11 @@ function updateReadout(i) {
   el("prediction").textContent = fmt(episode.prediction[i]);
   el("target").textContent = fmt(episode.target[i]);
   el("error").textContent = fmt(delta(episode, i));
+  if (episode.advantage) {
+    const value = episode.advantage[i];
+    el("advantage").textContent = signed(value);
+    el("advantage").className = polarity(value);
+  }
   el("back").disabled = i === 0;
   el("forward").disabled = i === last;
   moveCursor(i);
@@ -319,18 +386,29 @@ function hover(event) {
     return;
   }
   const x = chart.x(i);
-  el("preview").setAttribute("visibility","visible");
-  el("preview").setAttribute("x1",x);
-  el("preview").setAttribute("x2",x);
+  if (event.target.closest(".advHead")) return hidePreview();
+  for (const preview of [el("preview"), el("advPreview")]) {
+    if (!preview) continue;
+    preview.setAttribute("visibility", "visible");
+    preview.setAttribute("x1", x);
+    preview.setAttribute("x2", x);
+  }
   tip.hidden = false;
-  tip.style.left = Math.max(0, Math.min(plot.clientWidth - 180, x + (x + 195 > plot.clientWidth ? -192 : 12))) + "px";
+  const w = tip.offsetWidth;
+  const nearLeft = x + w + 12 > plot.clientWidth ? x - w - 12 : x + 12;
+  tip.style.left = Math.max(0, Math.min(plot.clientWidth - w, nearLeft)) + "px";
   tip.replaceChildren();
-  for (const [label,value,cls] of [
+  const rows = [
     ["帧 " + i, seconds(i) + " s", ""],
     ["预测值", episode.prediction[i].toFixed(6), "predText"],
     ["真实值 GT", episode.target[i].toFixed(6), "gtText"],
     ["绝对误差", delta(episode,i).toFixed(6), "errText"],
-  ]) {
+  ];
+  if (episode.advantage) {
+    const value = episode.advantage[i];
+    rows.push(["Advantage", signed(value), polarity(value)]);
+  }
+  for (const [label,value,cls] of rows) {
     const line = document.createElement("div"), number = document.createElement("span");
     number.className = cls;
     number.textContent = value;
@@ -341,6 +419,7 @@ function hover(event) {
 function hidePreview() {
   tip.hidden = true;
   el("preview")?.setAttribute("visibility","hidden");
+  el("advPreview")?.setAttribute("visibility","hidden");
 }
 let hoverAnimation;
 plot.onpointermove = event => {
@@ -349,7 +428,7 @@ plot.onpointermove = event => {
   hoverAnimation = requestAnimationFrame(() => hover(event));
 };
 plot.onpointerdown = event => {
-  if (!chart || event.button !== 0) return;
+  if (!chart || event.button !== 0 || event.target.closest(".advHead")) return;
   video.pause();
   hidePreview();
   plot.setPointerCapture(event.pointerId);
@@ -363,7 +442,9 @@ plot.onpointerup = event => {
 };
 plot.onpointercancel = () => { dragging = false; hidePreview(); };
 plot.onpointerleave = () => { cancelAnimationFrame(hoverAnimation); hidePreview(); };
-new ResizeObserver(renderChart).observe(plot);
+const resizeChart = new ResizeObserver(renderChart);
+resizeChart.observe(el("valuePlot"));
+resizeChart.observe(el("advPlot"));
 seek.oninput = () => jump(Number(seek.value));
 frameInput.onfocus = () => video.pause();
 frameInput.onchange = () => jump(frameInput.valueAsNumber);
