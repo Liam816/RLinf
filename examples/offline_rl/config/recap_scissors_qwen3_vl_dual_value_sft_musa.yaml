@@ -1,0 +1,100 @@
+# MUSA (8x MTT S5000, MCCL backend) dual-head (V_speed + V_succ) value SFT run
+# on 100 Atom pick_scissor episodes in source order, using Scheme A speed loss mask on failures.
+# Set REPO_PATH to the checkout and optionally override SCISSORS_DATA, QWEN3_VL_PATH and RUN_DIR.
+defaults:
+- model/recap_qwen3_vl_dual_value_model@actor.model
+- hybrid_engines/fsdp@actor.fsdp_config
+- _self_
+- override hydra/job_logging: stdout
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+  - file://${oc.env:REPO_PATH}/examples/offline_rl/config/
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-7
+runner:
+  task_type: sft
+  logger:
+    log_path: ${oc.env:RUN_DIR,./logs/scissors_qwen3_vl_dual_musa_${now:%Y%m%d_%H%M%S}}
+    project_name: rlinf_recap
+    experiment_name: scissors_qwen3_vl_dual_90_musa
+    logger_backends: [tensorboard]
+  max_epochs: -1
+  # The three reference runs retained step 4000 on a 10000-step cosine schedule.
+  max_steps: 4000
+  val_check_interval: ${runner.max_steps}
+  save_interval: ${runner.max_steps}
+data:
+  train_data_paths:
+  - dataset_path: ${oc.env:SCISSORS_DATA,/data/heping/dataset/QuicRobot/pick_scissor/atom_20261201_150115_without_ep0000_kvdb}
+  train_count: 90
+  loader:
+    _target_: rlinf.data.datasets.recap.atom_kvdb.AtomKVDBLoader
+    joint_state_dim: ${actor.model.state_dim}
+    task_id: 0
+    expected_episodes: 100
+    expected_frames: 42191
+    expected_successes: 100
+  target:
+    _target_: rlinf.data.datasets.recap.targets.DualReCapTarget
+    step_reward: -1.0
+    success_reward: 0.0
+    speed_gamma: 1.0
+    normalize_speed: true
+    speed_return_min: -664.0
+    speed_return_max: 0.0
+    clip_speed: false
+  collator:
+    _target_: rlinf.models.embodiment.value_model.recap.data_collator.VisionValueCollator
+    state_width: ${actor.model.action_dim}
+    image_processor:
+      _target_: rlinf.models.embodiment.value_model.recap.processing.ValueImageProcessor
+      image_size: ${actor.model.image_size}
+      do_augment: true
+  train_num_workers: 3
+  eval_num_workers: 0
+  multiprocessing_context: spawn
+  eval_batch_size: 8
+  prefetch_factor: 2
+  persistent_workers: true
+  pin_memory: true
+  seed: 42
+algorithm:
+  adv_type: gae
+actor:
+  group_name: ScissorsQwen3VLDualValueActor
+  training_backend: fsdp
+  micro_batch_size: 8
+  global_batch_size: 64
+  seed: 0
+  model:
+    qwen3_vl_path: ${oc.env:QWEN3_VL_PATH,/data/heping/checkpoints/Qwen3-VL-4B-Instruct}
+  optim:
+    lr: 3.0e-05
+    value_lr: 0.0002
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 0.01
+    clip_grad: 1.0
+    lr_scheduler: cosine
+    min_lr_rate: 0.1
+    lr_warmup_steps: 250
+    total_training_steps: 10000
+  fsdp_config:
+    strategy: fsdp
+    sharding_strategy: no_shard
+    use_orig_params: true
+    gradient_checkpointing: false
+    mixed_precision:
+      param_dtype: ${actor.model.precision}
+      reduce_dtype: ${actor.model.precision}
+      buffer_dtype: ${actor.model.precision}
+reward:
+  use_reward_model: false
+critic:
+  use_critic_model: false

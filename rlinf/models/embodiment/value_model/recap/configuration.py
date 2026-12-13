@@ -267,6 +267,13 @@ class ValueCriticConfig(VLMBaseConfig):
         state_hidden_dim: int = 256,
         state_dropout: float = 0.8,
         image_size: int | list[int] | tuple[int, int] | None = None,
+        dual_value_heads: bool = False,
+        success_num_bins: int = 2,
+        success_v_min: float = 0.0,
+        success_v_max: float = 1.0,
+        success_hl_sigma: float = 0.0,
+        speed_loss_weight: float = 1.0,
+        success_loss_weight: float = 1.0,
         **kwargs,
     ):
         # Accept and ignore legacy parameters for checkpoint compatibility
@@ -299,3 +306,21 @@ class ValueCriticConfig(VLMBaseConfig):
         self.state_hidden_dim = int(state_hidden_dim)
         self.state_dropout = float(state_dropout)
         self.image_size = image_size
+        self.dual_value_heads = bool(dual_value_heads)
+        self.success_num_bins = int(success_num_bins)
+        self.success_v_min = float(success_v_min)
+        self.success_v_max = float(success_v_max)
+        self.success_hl_sigma = float(success_hl_sigma)
+        self.speed_loss_weight = float(speed_loss_weight)
+        self.success_loss_weight = float(success_loss_weight)
+        if self.success_num_bins < 2:
+            raise ValueError(
+                f"success_num_bins must be >= 2, got {self.success_num_bins}"
+            )
+        if not self.success_v_min < self.success_v_max:
+            raise ValueError(
+                "success_v_min must be < success_v_max, got "
+                f"({self.success_v_min}, {self.success_v_max})"
+            )
+        if self.speed_loss_weight < 0.0 or self.success_loss_weight < 0.0:
+            raise ValueError("speed_loss_weight and success_loss_weight must be >= 0")

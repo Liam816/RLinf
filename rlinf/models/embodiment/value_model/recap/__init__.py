@@ -123,6 +123,13 @@ def get_model(cfg: DictConfig, torch_dtype=None) -> torch.nn.Module:
             "state_hidden_dim",
             "state_dropout",
             "attention_implementation",
+            "dual_value_heads",
+            "success_num_bins",
+            "success_v_min",
+            "success_v_max",
+            "success_hl_sigma",
+            "speed_loss_weight",
+            "success_loss_weight",
         ):
             _set(key)
         if cfg.get("image_size") is not None:

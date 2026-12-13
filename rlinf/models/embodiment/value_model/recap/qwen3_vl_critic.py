@@ -537,8 +537,11 @@ class CrossViewValueFusion(nn.Module):
         tokens.append(vis)
         masks.append(visual_attn_mask.to(dtype=torch.bool))
 
+        if cls_emb.ndim == 2:
+            cls_emb = cls_emb.unsqueeze(1)
+        num_cls = cls_emb.shape[1]
         tokens.append(cls_emb.to(device=device, dtype=dtype))
-        masks.append(torch.ones(batch_size, 1, dtype=torch.bool, device=device))
+        masks.append(torch.ones(batch_size, num_cls, dtype=torch.bool, device=device))
 
         x = torch.cat(tokens, dim=1)
         attn_mask = torch.cat(masks, dim=1)
@@ -550,7 +553,9 @@ class CrossViewValueFusion(nn.Module):
                 x = block(x, attn_mask)
 
         x = self.final_norm(x)
-        return x[:, -1, :]  # trailing [CLS] token
+        if num_cls == 1:
+            return x[:, -1, :]  # trailing [CLS] token
+        return x[:, -num_cls:, :]  # [B, num_cls, D] trailing [CLS] tokens
 
 
 class Qwen3VLValueCriticModel(nn.Module):
@@ -580,6 +585,13 @@ class Qwen3VLValueCriticModel(nn.Module):
         self.fusion_mlp_ratio = float(getattr(config, "fusion_mlp_ratio", 4.0))
         self.fusion_dropout = float(getattr(config, "fusion_dropout", 0.1))
         self.hl_sigma = float(getattr(config, "hl_sigma", 1.0))
+        self.dual_value_heads = bool(getattr(config, "dual_value_heads", False))
+        self.success_num_bins = int(getattr(config, "success_num_bins", 2))
+        self.success_v_min = float(getattr(config, "success_v_min", 0.0))
+        self.success_v_max = float(getattr(config, "success_v_max", 1.0))
+        self.success_hl_sigma = float(getattr(config, "success_hl_sigma", 0.0))
+        self.speed_loss_weight = float(getattr(config, "speed_loss_weight", 1.0))
+        self.success_loss_weight = float(getattr(config, "success_loss_weight", 1.0))
         self.freeze_vision_encoder = bool(
             getattr(config, "freeze_vision_encoder", False)
         )
@@ -643,6 +655,22 @@ class Qwen3VLValueCriticModel(nn.Module):
         self.v_max = config.v_max
         self.delta_z = (config.v_max - config.v_min) / (config.num_bins - 1)
 
+        if self.dual_value_heads:
+            # Named ``value_head_success`` so FSDP assigns ``value_lr`` via ``"value_head" in name``.
+            self.value_head_success = ValueHead(
+                hidden_size=self.fusion_dim,
+                num_bins=self.success_num_bins,
+                v_min=self.success_v_min,
+                v_max=self.success_v_max,
+                dropout=config.value_dropout,
+            )
+            self.success_delta_z = (self.success_v_max - self.success_v_min) / (
+                self.success_num_bins - 1
+            )
+        else:
+            self.value_head_success = None
+            self.success_delta_z = None
+
         precision = (
             getattr(config, "precision", None)
             or getattr(config, "dtype", None)
@@ -682,6 +710,8 @@ class Qwen3VLValueCriticModel(nn.Module):
         self.to(dtype=dtype)
         # Keep categorical support atoms in float32 for accurate bin expectation.
         self.value_head.atoms = self.value_head.atoms.float()
+        if self.value_head_success is not None:
+            self.value_head_success.atoms = self.value_head_success.atoms.float()
 
     def _set_requires_grad(self) -> None:
         if self.freeze_vision_encoder or self.freeze_vlm:
@@ -791,43 +821,84 @@ class Qwen3VLValueCriticModel(nn.Module):
         visual_attn_mask = torch.cat(cam_masks, dim=1).to(dtype=torch.bool)
         return visual_embeds, merged_hw_per_cam, visual_attn_mask
 
+    @staticmethod
+    def _compute_head_output(
+        head: ValueHead, cls_hidden: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        logits = head(cls_hidden)
+        probs = F.softmax(logits.float(), dim=-1)
+        atoms = head.atoms.to(device=probs.device, dtype=torch.float32)
+        values = (probs * atoms).sum(dim=-1)
+        return values, logits, probs
+
     def _compute_value_from_hidden(
         self, cls_hidden: Tensor
     ) -> tuple[Tensor, Tensor, Tensor]:
-        logits = self.value_head(cls_hidden)
-        probs = F.softmax(logits.float(), dim=-1)
-        values = (probs * self.value_head.atoms.float()).sum(dim=-1)
-        return values, logits, probs
+        return self._compute_head_output(self.value_head, cls_hidden)
 
     def _compute_categorical_loss(
-        self, logits: Tensor, target_values: Tensor
+        self,
+        logits: Tensor,
+        target_values: Tensor,
+        *,
+        num_bins: int | None = None,
+        v_min: float | None = None,
+        v_max: float | None = None,
+        hl_sigma: float | None = None,
+        sample_mask: Optional[Tensor] = None,
     ) -> tuple[Tensor, dict[str, Tensor]]:
+        num_bins = self.num_bins if num_bins is None else int(num_bins)
+        v_min = self.v_min if v_min is None else float(v_min)
+        v_max = self.v_max if v_max is None else float(v_max)
+        hl_sigma = self.hl_sigma if hl_sigma is None else float(hl_sigma)
+        delta_z = (v_max - v_min) / float(num_bins - 1)
+
         target_values = prepare_target_values(
             target_values,
-            v_min=self.v_min,
-            v_max=self.v_max,
+            v_min=v_min,
+            v_max=v_max,
             expected_batch_size=logits.shape[0],
         )
         target_probs = compute_hl_gauss_targets(
             target_values,
-            num_bins=self.num_bins,
-            v_min=self.v_min,
-            v_max=self.v_max,
-            hl_sigma=self.hl_sigma,
+            num_bins=num_bins,
+            v_min=v_min,
+            v_max=v_max,
+            hl_sigma=hl_sigma,
         )
         loss = -(target_probs * F.log_softmax(logits.float(), dim=-1)).sum(dim=-1)
 
-        b = (target_values - self.v_min) / self.delta_z
-        lower = b.floor().long().clamp(0, self.num_bins - 1)
-        upper = b.ceil().long().clamp(0, self.num_bins - 1)
+        b = (target_values - v_min) / delta_z
+        lower = b.floor().long().clamp(0, num_bins - 1)
+        upper = b.ceil().long().clamp(0, num_bins - 1)
         d_to_l = b - lower.float()
         d_to_u = upper.float() - b
         pred_bin = logits.argmax(dim=-1)
         best_target_bin = torch.where(d_to_u >= d_to_l, lower, upper)
-        acc_best = (pred_bin == best_target_bin).float().mean()
-        acc_neighbor = ((pred_bin == lower) | (pred_bin == upper)).float().mean()
+        acc_best_vec = (pred_bin == best_target_bin).float()
+        acc_neighbor_vec = ((pred_bin == lower) | (pred_bin == upper)).float()
         min_dist = torch.min((pred_bin - lower).abs(), (pred_bin - upper).abs()).float()
-        mae = (min_dist * self.delta_z).mean()
+        mae_vec = min_dist * delta_z
+
+        if sample_mask is not None:
+            mask = (
+                sample_mask.to(device=logits.device, dtype=torch.float32)
+                .view(-1)
+                .clamp_min(0.0)
+            )
+            if mask.shape[0] != logits.shape[0]:
+                raise ValueError(
+                    "sample_mask batch size does not match logits: "
+                    f"logits_batch={logits.shape[0]}, mask_batch={mask.shape[0]}"
+                )
+            denom = mask.sum().clamp_min(1.0)
+            acc_best = (acc_best_vec * mask).sum() / denom
+            acc_neighbor = (acc_neighbor_vec * mask).sum() / denom
+            mae = (mae_vec * mask).sum() / denom
+        else:
+            acc_best = acc_best_vec.mean()
+            acc_neighbor = acc_neighbor_vec.mean()
+            mae = mae_vec.mean()
 
         return loss, {
             "acc_best": acc_best,
@@ -839,6 +910,9 @@ class Qwen3VLValueCriticModel(nn.Module):
         self,
         observation: dict[str, Any],
         target_values: Optional[Tensor] = None,
+        target_speed: Optional[Tensor] = None,
+        target_success: Optional[Tensor] = None,
+        speed_loss_mask: Optional[Tensor] = None,
         **kwargs,
     ) -> CriticOutput:
         images = observation["images"]
@@ -853,37 +927,161 @@ class Qwen3VLValueCriticModel(nn.Module):
             visual_embeds = visual_embeds.detach()
 
         batch_size = visual_embeds.shape[0]
-        cls_emb = self.value_head.get_cls_embedding(batch_size).to(
+        speed_cls_emb = self.value_head.get_cls_embedding(batch_size).to(
             device=device, dtype=model_dtype
         )
-        cls_hidden = self.value_head_fusion(
+
+        if not self.dual_value_heads:
+            cls_hidden = self.value_head_fusion(
+                visual_embeds=visual_embeds,
+                merged_hw_per_cam=merged_hw_per_cam,
+                visual_attn_mask=visual_attn_mask,
+                cls_emb=speed_cls_emb,
+                task_id=observation.get("task_id"),
+                state=observation.get("state"),
+            )
+            values, logits, probs = self._compute_value_from_hidden(cls_hidden)
+
+            loss = None
+            cat_metrics = None
+            if target_values is not None:
+                loss_vec, cat_metrics = self._compute_categorical_loss(
+                    logits, target_values
+                )
+                loss = loss_vec.mean()
+
+            return CriticOutput(
+                loss=loss,
+                predicted_values=values,
+                logits=logits,
+                probs=probs,
+                atoms=self.value_head.atoms,
+                hidden_states=cls_hidden,
+                cat_acc_best=cat_metrics["acc_best"] if cat_metrics else None,
+                cat_acc_neighbor=cat_metrics["acc_neighbor"] if cat_metrics else None,
+                mae=cat_metrics["mae"] if cat_metrics else None,
+            )
+
+        assert self.value_head_success is not None
+        success_cls_emb = self.value_head_success.get_cls_embedding(batch_size).to(
+            device=device, dtype=model_dtype
+        )
+        dual_cls_emb = torch.cat([speed_cls_emb, success_cls_emb], dim=1)
+        dual_hidden = self.value_head_fusion(
             visual_embeds=visual_embeds,
             merged_hw_per_cam=merged_hw_per_cam,
             visual_attn_mask=visual_attn_mask,
-            cls_emb=cls_emb,
+            cls_emb=dual_cls_emb,
             task_id=observation.get("task_id"),
             state=observation.get("state"),
         )
-        values, logits, probs = self._compute_value_from_hidden(cls_hidden)
+        speed_hidden = dual_hidden[:, 0, :]
+        success_hidden = dual_hidden[:, 1, :]
+
+        speed_values, speed_logits, speed_probs = self._compute_head_output(
+            self.value_head, speed_hidden
+        )
+        success_values, success_logits, success_probs = self._compute_head_output(
+            self.value_head_success, success_hidden
+        )
 
         loss = None
+        speed_loss = None
+        success_loss = None
+        speed_valid_fraction = None
         cat_metrics = None
-        if target_values is not None:
-            loss_vec, cat_metrics = self._compute_categorical_loss(
-                logits, target_values
+        success_acc = None
+        success_mae = None
+
+        resolved_speed_target = (
+            target_speed if target_speed is not None else target_values
+        )
+        has_any_target = (
+            resolved_speed_target is not None or target_success is not None
+        )
+        if has_any_target:
+            if resolved_speed_target is None or target_success is None:
+                raise ValueError(
+                    "dual_value_heads=True requires both target_speed (or target_values) "
+                    "and target_success when computing loss; configure DualReCapTarget."
+                )
+            if speed_loss_mask is not None:
+                mask = (
+                    speed_loss_mask.to(device=device, dtype=torch.float32)
+                    .view(-1)
+                    .clamp_min(0.0)
+                )
+                if mask.shape[0] != batch_size:
+                    raise ValueError(
+                        "speed_loss_mask batch size does not match logits: "
+                        f"logits_batch={batch_size}, mask_batch={mask.shape[0]}"
+                    )
+            else:
+                mask = torch.ones(batch_size, device=device, dtype=torch.float32)
+
+            speed_loss_vec, cat_metrics = self._compute_categorical_loss(
+                speed_logits,
+                resolved_speed_target,
+                num_bins=self.num_bins,
+                v_min=self.v_min,
+                v_max=self.v_max,
+                hl_sigma=self.hl_sigma,
+                sample_mask=mask,
             )
-            loss = loss_vec.mean()
+            # Scheme A loss mask: FSDP-safe zero-grad multiplication when a batch has no successes.
+            valid_count = mask.sum()
+            speed_loss = (speed_loss_vec * mask).sum() / valid_count.clamp_min(1.0)
+            speed_valid_fraction = valid_count / float(max(batch_size, 1))
+
+            success_loss_vec, _ = self._compute_categorical_loss(
+                success_logits,
+                target_success,
+                num_bins=self.success_num_bins,
+                v_min=self.success_v_min,
+                v_max=self.success_v_max,
+                hl_sigma=self.success_hl_sigma,
+            )
+            success_loss = success_loss_vec.mean()
+
+            target_success_flat = prepare_target_values(
+                target_success,
+                v_min=self.success_v_min,
+                v_max=self.success_v_max,
+                expected_batch_size=batch_size,
+            )
+            mid = 0.5 * (self.success_v_min + self.success_v_max)
+            success_acc = (
+                ((success_values >= mid) == (target_success_flat >= mid)).float().mean()
+            )
+            success_mae = (success_values - target_success_flat).abs().mean()
+
+            loss = (
+                self.speed_loss_weight * speed_loss
+                + self.success_loss_weight * success_loss
+            )
 
         return CriticOutput(
             loss=loss,
-            predicted_values=values,
-            logits=logits,
-            probs=probs,
+            predicted_values=speed_values,
+            logits=speed_logits,
+            probs=speed_probs,
             atoms=self.value_head.atoms,
-            hidden_states=cls_hidden,
+            hidden_states=dual_hidden,
             cat_acc_best=cat_metrics["acc_best"] if cat_metrics else None,
             cat_acc_neighbor=cat_metrics["acc_neighbor"] if cat_metrics else None,
             mae=cat_metrics["mae"] if cat_metrics else None,
+            speed_loss=speed_loss,
+            success_loss=success_loss,
+            predicted_speed=speed_values,
+            predicted_success=success_values,
+            speed_logits=speed_logits,
+            speed_probs=speed_probs,
+            success_logits=success_logits,
+            success_probs=success_probs,
+            success_atoms=self.value_head_success.atoms,
+            speed_valid_fraction=speed_valid_fraction,
+            success_acc=success_acc,
+            success_mae=success_mae,
         )
 
     @torch.inference_mode()
@@ -893,3 +1091,11 @@ class Qwen3VLValueCriticModel(nn.Module):
     @torch.inference_mode()
     def predict_value(self, observation: dict[str, Any]) -> Tensor:
         return self.predict(observation).predicted_values
+
+    @torch.inference_mode()
+    def predict_dual_values(self, observation: dict[str, Any]) -> tuple[Tensor, Tensor]:
+        if not self.dual_value_heads:
+            raise RuntimeError("predict_dual_values requires dual_value_heads=True")
+        out = self.predict(observation)
+        assert out.predicted_speed is not None and out.predicted_success is not None
+        return out.predicted_speed, out.predicted_success

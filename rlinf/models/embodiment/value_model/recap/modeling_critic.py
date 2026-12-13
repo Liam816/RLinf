@@ -80,6 +80,19 @@ class CriticOutput(ModelOutput):
     cat_acc_best: Optional[torch.FloatTensor] = None
     cat_acc_neighbor: Optional[torch.FloatTensor] = None
     mae: Optional[torch.FloatTensor] = None
+    # Dual-head (decoupled speed + success) fields; None in single-head mode.
+    speed_loss: Optional[torch.FloatTensor] = None
+    success_loss: Optional[torch.FloatTensor] = None
+    predicted_speed: Optional[torch.FloatTensor] = None
+    predicted_success: Optional[torch.FloatTensor] = None
+    speed_logits: Optional[torch.FloatTensor] = None
+    speed_probs: Optional[torch.FloatTensor] = None
+    success_logits: Optional[torch.FloatTensor] = None
+    success_probs: Optional[torch.FloatTensor] = None
+    success_atoms: Optional[torch.FloatTensor] = None
+    speed_valid_fraction: Optional[torch.FloatTensor] = None
+    success_acc: Optional[torch.FloatTensor] = None
+    success_mae: Optional[torch.FloatTensor] = None
 
 
 class ValueHead(nn.Module):

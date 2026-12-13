@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from bisect import bisect_right
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -61,11 +61,11 @@ class EpisodeDataLoader(ABC):
 
 
 class EpisodeTarget(ABC):
-    """Strategy for computing scalar VF, critic or Q labels from a trajectory."""
+    """Strategy for computing scalar or multi-field VF/critic labels from a trajectory."""
 
     @abstractmethod
-    def __call__(self, episode: Episode) -> np.ndarray:
-        """Return one finite target per frame in the original order."""
+    def __call__(self, episode: Episode) -> np.ndarray | dict[str, np.ndarray]:
+        """Return per-frame finite target array or dict of per-frame finite arrays."""
 
 
 class EpisodeDataset(Dataset):
@@ -82,19 +82,44 @@ class EpisodeDataset(Dataset):
         if not self.episode_ids or len(set(episode_ids)) != len(episode_ids):
             raise ValueError("Expected nonempty, unique episode IDs")
         self.offsets = [0]
-        self.targets = []
+        self.targets: list[np.ndarray | dict[str, np.ndarray]] = []
+        expected_keys: tuple[str, ...] | None = None
         for index in self.episode_ids:
             if not 0 <= index < len(loader.episodes):
                 raise IndexError(index)
             episode = loader.episodes[index]
-            values = np.asarray(target(episode), dtype=np.float32)
-            if (
-                not len(episode)
-                or values.shape != (len(episode),)
-                or not np.isfinite(values).all()
-            ):
+            if not len(episode):
                 raise ValueError(f"Invalid frame targets for episode {index}")
-            self.targets.append(values)
+            raw_target = target(episode)
+            if isinstance(raw_target, Mapping):
+                if not raw_target:
+                    raise ValueError(f"Invalid frame targets for episode {index}")
+                keys = tuple(sorted(raw_target.keys()))
+                if expected_keys is None:
+                    expected_keys = keys
+                elif keys != expected_keys:
+                    raise ValueError(
+                        f"Inconsistent target keys for episode {index}: "
+                        f"expected {expected_keys}, got {keys}"
+                    )
+                frame_targets: dict[str, np.ndarray] = {}
+                for key, arr in raw_target.items():
+                    values = np.asarray(arr, dtype=np.float32)
+                    if values.shape != (len(episode),) or not np.isfinite(values).all():
+                        raise ValueError(
+                            f"Invalid frame targets for episode {index} key '{key}'"
+                        )
+                    frame_targets[key] = values
+                self.targets.append(frame_targets)
+            else:
+                if expected_keys is not None:
+                    raise ValueError(
+                        f"Inconsistent target structure for episode {index}"
+                    )
+                values = np.asarray(raw_target, dtype=np.float32)
+                if values.shape != (len(episode),) or not np.isfinite(values).all():
+                    raise ValueError(f"Invalid frame targets for episode {index}")
+                self.targets.append(values)
             self.offsets.append(self.offsets[-1] + len(episode))
 
     def __len__(self) -> int:
@@ -106,12 +131,18 @@ class EpisodeDataset(Dataset):
         pos = bisect_right(self.offsets, index) - 1
         episode_id = self.episode_ids[pos]
         frame = index - self.offsets[pos]
-        return {
+        item = {
             **self.loader.read_frame(episode_id, frame),
             "episode_index": episode_id,
             "frame_index": frame,
-            "target_values": self.targets[pos][frame],
         }
+        ep_target = self.targets[pos]
+        if isinstance(ep_target, dict):
+            for key, values in ep_target.items():
+                item[key] = values[frame]
+        else:
+            item["target_values"] = ep_target[frame]
+        return item
 
 
 def split_episodes(

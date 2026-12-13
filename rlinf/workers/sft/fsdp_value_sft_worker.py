@@ -157,6 +157,222 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
             "episode_count": float(len(np.unique(rows[:, 0]))),
         }
 
+    @staticmethod
+    def _safe_mean_std(values: torch.Tensor) -> tuple[float, float]:
+        flat = values.detach().float().view(-1)
+        if flat.numel() == 0:
+            return 0.0, 0.0
+        mean = flat.mean().item()
+        std = flat.std().item() if flat.numel() > 1 else 0.0
+        return mean, std
+
+    @staticmethod
+    def _as_float(value) -> float:
+        return value.detach().item() if isinstance(value, torch.Tensor) else float(value)
+
+    @classmethod
+    def _dual_frame_metrics(
+        cls, rows: np.ndarray, expected_count: int
+    ) -> tuple[np.ndarray, dict[str, float]]:
+        """Remove distributed sampler padding and score dual speed + success heads.
+
+        Expected columns:
+        ``[episode, frame, speed_pred, speed_target, success_pred, success_target, speed_mask]``.
+        Speed metrics are computed only over ``speed_mask > 0`` (Scheme A); success metrics
+        are computed over all frames.
+        """
+        if rows.ndim != 2 or rows.shape[1] != 7:
+            raise ValueError(
+                f"Expected 7-column dual eval rows, got shape {tuple(rows.shape)}"
+            )
+        _, indices = np.unique(rows[:, :2], axis=0, return_index=True)
+        if len(indices) != expected_count:
+            raise ValueError(
+                f"Expected {expected_count} unique frames, got {len(indices)}"
+            )
+        rows = rows[indices]
+        if not np.isfinite(rows).all():
+            raise ValueError("Non-finite predictions or labels during evaluation")
+
+        speed_pred, speed_target = rows[:, 2], rows[:, 3]
+        success_pred, success_target = rows[:, 4], rows[:, 5]
+        valid_speed = rows[:, 6] > 0.0
+
+        if valid_speed.any():
+            speed_residual = speed_pred[valid_speed] - speed_target[valid_speed]
+            speed_mae = float(np.abs(speed_residual).mean())
+            speed_rmse = float(np.sqrt(np.square(speed_residual).mean()))
+            speed_bias = float(speed_residual.mean())
+            speed_spearman = cls._compute_spearman(
+                speed_pred[valid_speed], speed_target[valid_speed]
+            )
+        else:
+            speed_mae = 0.0
+            speed_rmse = 0.0
+            speed_bias = 0.0
+            speed_spearman = 0.0
+
+        success_residual = success_pred - success_target
+        success_brier = float(np.square(success_residual).mean())
+        success_acc = float(
+            ((success_pred >= 0.5) == (success_target >= 0.5)).mean()
+        )
+
+        return rows, {
+            "expected_value_mae": speed_mae,
+            "value_rmse": speed_rmse,
+            "value_bias": speed_bias,
+            "value_spearman": speed_spearman,
+            "speed_expected_value_mae": speed_mae,
+            "speed_value_rmse": speed_rmse,
+            "speed_value_bias": speed_bias,
+            "speed_value_spearman": speed_spearman,
+            "speed_valid_frame_count": float(valid_speed.sum()),
+            "success_mae": float(np.abs(success_residual).mean()),
+            "success_rmse": float(np.sqrt(success_brier)),
+            "success_brier": success_brier,
+            "success_bias": float(success_residual.mean()),
+            "success_acc": success_acc,
+            "success_spearman": cls._compute_spearman(success_pred, success_target),
+            "success_rate_target": float(success_target.mean()),
+            "success_rate_pred_mean": float(success_pred.mean()),
+            "frame_count": float(len(rows)),
+            "episode_count": float(len(np.unique(rows[:, 0]))),
+        }
+
+    @staticmethod
+    def _dual_model_kwargs(extra: dict) -> dict:
+        return {
+            key: extra[key]
+            for key in ("target_speed", "target_success", "speed_loss_mask")
+            if key in extra
+        }
+
+    @classmethod
+    def _collect_step_metrics(
+        cls,
+        result,
+        target_values: torch.Tensor | None,
+        extra: dict,
+        *,
+        include_expected_mae: bool,
+    ) -> dict[str, float]:
+        """Collect step metrics with identical keys across ranks for all_reduce_dict."""
+        metrics: dict[str, float] = {}
+        is_dual = getattr(result, "predicted_success", None) is not None
+
+        if not is_dual:
+            if result.predicted_values is not None:
+                pred_mean, pred_std = cls._safe_mean_std(result.predicted_values)
+                metrics["predicted_value_mean"] = pred_mean
+                metrics["predicted_value_std"] = pred_std
+            if result.cat_acc_best is not None:
+                metrics["cat_acc_best"] = cls._as_float(result.cat_acc_best)
+            if result.cat_acc_neighbor is not None:
+                metrics["cat_acc_neighbor"] = cls._as_float(result.cat_acc_neighbor)
+            if result.mae is not None:
+                metrics["mae"] = cls._as_float(result.mae)
+            if result.predicted_values is not None and target_values is not None:
+                if include_expected_mae:
+                    metrics["expected_value_mae"] = (
+                        (
+                            result.predicted_values.detach().float().view(-1)
+                            - target_values.detach().float().view(-1)
+                        )
+                        .abs()
+                        .mean()
+                        .item()
+                    )
+                metrics.update(
+                    cls._compute_value_spearman(result.predicted_values, target_values)
+                )
+            if result.loss is not None:
+                metrics["loss"] = cls._as_float(result.loss)
+            if target_values is not None:
+                tgt_mean, tgt_std = cls._safe_mean_std(target_values)
+                metrics["target_value_mean"] = tgt_mean
+                metrics["target_value_std"] = tgt_std
+            return metrics
+
+        # Dual-head metrics (speed + success, Scheme A masked speed evaluation).
+        pred_speed = result.predicted_speed
+        pred_success = result.predicted_success
+        speed_targets = extra.get("target_speed", target_values)
+        success_targets = extra.get("target_success")
+        speed_mask = extra.get("speed_loss_mask")
+
+        sp_mean, sp_std = cls._safe_mean_std(pred_speed)
+        metrics["predicted_value_mean"] = sp_mean
+        metrics["predicted_value_std"] = sp_std
+        metrics["predicted_speed_mean"] = sp_mean
+        metrics["predicted_speed_std"] = sp_std
+
+        su_mean, su_std = cls._safe_mean_std(pred_success)
+        metrics["predicted_success_mean"] = su_mean
+        metrics["predicted_success_std"] = su_std
+
+        if result.cat_acc_best is not None:
+            metrics["cat_acc_best"] = cls._as_float(result.cat_acc_best)
+        if result.cat_acc_neighbor is not None:
+            metrics["cat_acc_neighbor"] = cls._as_float(result.cat_acc_neighbor)
+        if result.mae is not None:
+            metrics["mae"] = cls._as_float(result.mae)
+        if result.speed_loss is not None:
+            metrics["speed_loss"] = cls._as_float(result.speed_loss)
+        if result.success_loss is not None:
+            metrics["success_loss"] = cls._as_float(result.success_loss)
+        if result.speed_valid_fraction is not None:
+            metrics["speed_valid_fraction"] = cls._as_float(result.speed_valid_fraction)
+        if result.success_acc is not None:
+            metrics["success_acc"] = cls._as_float(result.success_acc)
+        if result.success_mae is not None:
+            metrics["success_mae"] = cls._as_float(result.success_mae)
+
+        if speed_targets is not None:
+            pred_sp_flat = pred_speed.detach().float().view(-1)
+            tgt_sp_flat = speed_targets.detach().float().view(-1)
+            if speed_mask is not None:
+                valid = speed_mask.detach().view(-1) > 0
+                pred_sp_valid = pred_sp_flat[valid]
+                tgt_sp_valid = tgt_sp_flat[valid]
+            else:
+                pred_sp_valid = pred_sp_flat
+                tgt_sp_valid = tgt_sp_flat
+
+            if tgt_sp_valid.numel() > 0:
+                sp_exp_mae = (pred_sp_valid - tgt_sp_valid).abs().mean().item()
+                sp_spearman = cls._compute_spearman(
+                    pred_sp_valid.cpu().numpy(), tgt_sp_valid.cpu().numpy()
+                )
+            else:
+                sp_exp_mae = 0.0
+                sp_spearman = 0.0
+
+            if include_expected_mae:
+                metrics["expected_value_mae"] = sp_exp_mae
+                metrics["speed_expected_value_mae"] = sp_exp_mae
+            metrics["value_spearman"] = sp_spearman
+            metrics["speed_spearman"] = sp_spearman
+            tgt_sp_mean, tgt_sp_std = cls._safe_mean_std(tgt_sp_valid)
+            metrics["target_value_mean"] = tgt_sp_mean
+            metrics["target_value_std"] = tgt_sp_std
+            metrics["target_speed_mean"] = tgt_sp_mean
+            metrics["target_speed_std"] = tgt_sp_std
+
+        if success_targets is not None:
+            pred_su_flat = pred_success.detach().float().view(-1)
+            tgt_su_flat = success_targets.detach().float().view(-1)
+            metrics["success_brier"] = (
+                (pred_su_flat - tgt_su_flat).square().mean().item()
+            )
+            tgt_su_mean, tgt_su_std = cls._safe_mean_std(tgt_su_flat)
+            metrics["target_success_mean"] = tgt_su_mean
+            metrics["target_success_std"] = tgt_su_std
+
+        if result.loss is not None:
+            metrics["loss"] = cls._as_float(result.loss)
+        return metrics
+
     def build_dataloader(self):
         """Build dataloader from ``data.train_data_paths`` list."""
         try:
@@ -518,61 +734,21 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                 batch = next(self.data_iter)
                 obs, target_values, extra = self._prepare_input(batch)
 
+                model_kwargs = self._dual_model_kwargs(extra)
                 with self.amp_context:
-                    result = self.model(observation=obs, target_values=target_values)
+                    result = self.model(
+                        observation=obs, target_values=target_values, **model_kwargs
+                    )
                     loss = result.loss
 
-                metrics = {}
-                if result.predicted_values is not None:
-                    metrics["predicted_value_mean"] = (
-                        result.predicted_values.detach().mean().item()
-                    )
-                    metrics["predicted_value_std"] = (
-                        result.predicted_values.detach().std().item()
-                    )
-                if result.cat_acc_best is not None:
-                    metrics["cat_acc_best"] = (
-                        result.cat_acc_best.detach().item()
-                        if isinstance(result.cat_acc_best, torch.Tensor)
-                        else result.cat_acc_best
-                    )
-                if result.cat_acc_neighbor is not None:
-                    metrics["cat_acc_neighbor"] = (
-                        result.cat_acc_neighbor.detach().item()
-                        if isinstance(result.cat_acc_neighbor, torch.Tensor)
-                        else result.cat_acc_neighbor
-                    )
-                if result.mae is not None:
-                    metrics["mae"] = (
-                        result.mae.detach().item()
-                        if isinstance(result.mae, torch.Tensor)
-                        else result.mae
-                    )
-                if result.predicted_values is not None and target_values is not None:
-                    metrics["expected_value_mae"] = (
-                        (
-                            result.predicted_values.detach().float().view(-1)
-                            - target_values.view(-1)
-                        )
-                        .abs()
-                        .mean()
-                        .item()
-                    )
-                    metrics.update(
-                        self._compute_value_spearman(
-                            result.predicted_values,
-                            target_values,
-                        )
-                    )
+                metrics = self._collect_step_metrics(
+                    result, target_values, extra, include_expected_mae=True
+                )
 
                 scaled_loss = loss / self.gradient_accumulation
                 with backward_ctx:
                     self.grad_scaler.scale(scaled_loss).backward()
 
-                metrics["loss"] = loss.detach().item()
-                if target_values is not None:
-                    metrics["target_value_mean"] = target_values.detach().mean().item()
-                    metrics["target_value_std"] = target_values.detach().std().item()
                 all_metrics.append(metrics)
 
             grad_norm, lr_list = self.optimizer_step()
@@ -622,52 +798,91 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                     batch_metrics: list[dict[str, float]] = []
                     pred_batches: list[np.ndarray] = []
                     target_batches: list[np.ndarray] = []
+                    success_pred_batches: list[np.ndarray] = []
+                    success_target_batches: list[np.ndarray] = []
+                    speed_mask_batches: list[np.ndarray] = []
                     frame_batches: list[np.ndarray] = []
+                    dual_mode = False
                     for batch in loader:
-                        obs, target_values, _ = self._prepare_input(batch)
+                        obs, target_values, extra = self._prepare_input(batch)
+                        model_kwargs = self._dual_model_kwargs(extra)
 
                         with self.amp_context:
                             result = self.model(
-                                observation=obs, target_values=target_values
+                                observation=obs,
+                                target_values=target_values,
+                                **model_kwargs,
                             )
-                            loss = result.loss
 
-                        metrics: dict[str, float] = {}
-                        if result.predicted_values is not None:
-                            metrics["predicted_value_mean"] = (
-                                result.predicted_values.detach().mean().item()
-                            )
-                            metrics["predicted_value_std"] = (
-                                result.predicted_values.detach().std().item()
-                            )
-                        if result.cat_acc_best is not None:
-                            metrics["cat_acc_best"] = (
-                                result.cat_acc_best.detach().item()
-                                if isinstance(result.cat_acc_best, torch.Tensor)
-                                else result.cat_acc_best
-                            )
-                        if result.cat_acc_neighbor is not None:
-                            metrics["cat_acc_neighbor"] = (
-                                result.cat_acc_neighbor.detach().item()
-                                if isinstance(result.cat_acc_neighbor, torch.Tensor)
-                                else result.cat_acc_neighbor
-                            )
-                        if result.mae is not None:
-                            metrics["mae"] = (
-                                result.mae.detach().item()
-                                if isinstance(result.mae, torch.Tensor)
-                                else result.mae
-                            )
-                        if (
+                        metrics = self._collect_step_metrics(
+                            result, target_values, extra, include_expected_mae=False
+                        )
+                        is_dual = getattr(result, "predicted_success", None) is not None
+                        if is_dual:
+                            dual_mode = True
+                            speed_targets = extra.get("target_speed", target_values)
+                            success_targets = extra.get("target_success")
+                            speed_mask = extra.get("speed_loss_mask")
+                            if (
+                                result.predicted_speed is not None
+                                and speed_targets is not None
+                                and success_targets is not None
+                            ):
+                                sp_pred_np = (
+                                    result.predicted_speed.detach()
+                                    .float()
+                                    .view(-1)
+                                    .cpu()
+                                    .numpy()
+                                )
+                                sp_tgt_np = (
+                                    speed_targets.detach()
+                                    .float()
+                                    .view(-1)
+                                    .cpu()
+                                    .numpy()
+                                )
+                                su_pred_np = (
+                                    result.predicted_success.detach()
+                                    .float()
+                                    .view(-1)
+                                    .cpu()
+                                    .numpy()
+                                )
+                                su_tgt_np = (
+                                    success_targets.detach()
+                                    .float()
+                                    .view(-1)
+                                    .cpu()
+                                    .numpy()
+                                )
+                                mask_np = (
+                                    speed_mask.detach()
+                                    .float()
+                                    .view(-1)
+                                    .cpu()
+                                    .numpy()
+                                    if speed_mask is not None
+                                    else np.ones_like(sp_tgt_np)
+                                )
+                                pred_batches.append(sp_pred_np)
+                                target_batches.append(sp_tgt_np)
+                                success_pred_batches.append(su_pred_np)
+                                success_target_batches.append(su_tgt_np)
+                                speed_mask_batches.append(mask_np)
+                                if "episode_index" in batch and "frame_index" in batch:
+                                    frame_batches.append(
+                                        np.column_stack(
+                                            (
+                                                batch["episode_index"],
+                                                batch["frame_index"],
+                                            )
+                                        )
+                                    )
+                        elif (
                             result.predicted_values is not None
                             and target_values is not None
                         ):
-                            metrics.update(
-                                self._compute_value_spearman(
-                                    result.predicted_values,
-                                    target_values,
-                                )
-                            )
                             pred_batches.append(
                                 result.predicted_values.detach()
                                 .float()
@@ -684,14 +899,6 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                                         (batch["episode_index"], batch["frame_index"])
                                     )
                                 )
-                        metrics["loss"] = loss.detach().item()
-                        if target_values is not None:
-                            metrics["target_value_mean"] = (
-                                target_values.detach().mean().item()
-                            )
-                            metrics["target_value_std"] = (
-                                target_values.detach().std().item()
-                            )
                         batch_metrics.append(metrics)
 
                     if batch_metrics:
@@ -702,7 +909,46 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                         all_dataset_metrics[ds_name] = {
                             k: sum(v) / len(v) for k, v in agg.items()
                         }
-                        if frame_batches:
+                        if frame_batches and dual_mode:
+                            rows = self._gather_eval_array(
+                                np.column_stack(
+                                    (
+                                        np.concatenate(frame_batches),
+                                        np.concatenate(pred_batches),
+                                        np.concatenate(target_batches),
+                                        np.concatenate(success_pred_batches),
+                                        np.concatenate(success_target_batches),
+                                        np.concatenate(speed_mask_batches),
+                                    )
+                                )
+                            )
+                            rows, exact = self._dual_frame_metrics(
+                                rows, len(loader.dataset)
+                            )
+                            all_dataset_metrics[ds_name].update(exact)
+                            if self._rank == 0:
+                                out = (
+                                    Path(self.cfg.runner.logger.log_path)
+                                    / "eval"
+                                    / f"step_{self.global_step + 1}"
+                                )
+                                out.mkdir(parents=True, exist_ok=True)
+                                np.savez_compressed(
+                                    out / f"{ds_name}.npz",
+                                    episode=rows[:, 0].astype(np.int64),
+                                    frame=rows[:, 1].astype(np.int64),
+                                    prediction=rows[:, 2],
+                                    target=rows[:, 3],
+                                    speed_prediction=rows[:, 2],
+                                    speed_target=rows[:, 3],
+                                    success_prediction=rows[:, 4],
+                                    success_target=rows[:, 5],
+                                    speed_loss_mask=rows[:, 6],
+                                )
+                                (out / f"{ds_name}.json").write_text(
+                                    json.dumps(exact, indent=2) + "\n"
+                                )
+                        elif frame_batches:
                             rows = self._gather_eval_array(
                                 np.column_stack(
                                     (
@@ -738,7 +984,24 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
                             gathered_target = self._gather_eval_array(
                                 np.concatenate(target_batches, axis=0)
                             )
-                            if (
+                            if dual_mode and speed_mask_batches:
+                                gathered_mask = self._gather_eval_array(
+                                    np.concatenate(speed_mask_batches, axis=0)
+                                )
+                                if (
+                                    gathered_pred is not None
+                                    and gathered_target is not None
+                                    and gathered_mask is not None
+                                ):
+                                    valid = gathered_mask > 0.0
+                                    if valid.any():
+                                        all_dataset_metrics[ds_name].update(
+                                            self._compute_value_spearman_from_arrays(
+                                                gathered_pred[valid],
+                                                gathered_target[valid],
+                                            )
+                                        )
+                            elif (
                                 gathered_pred is not None
                                 and gathered_target is not None
                             ):
@@ -796,6 +1059,9 @@ class FSDPValueSftWorker(FSDPModelManager, Worker):
             "reward_sum",
             "num_valid_rewards",
             "dones",
+            "target_speed",
+            "target_success",
+            "speed_loss_mask",
         ):
             val = batch.get(key)
             if val is not None:
