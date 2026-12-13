@@ -47,11 +47,16 @@ class AtomKVDBLoader(EpisodeDataLoader):
         expected_episodes: int | None = None,
         expected_frames: int | None = None,
         expected_successes: int | None = None,
+        override_is_success: bool | None = None,
     ) -> None:
         import lz4.frame
 
         root = Path(dataset_path).expanduser()
+        self.root = root
         self.task_id = task_id
+        self.override_is_success = (
+            bool(override_is_success) if override_is_success is not None else None
+        )
         meta = json.loads((root / "conversion_meta.json").read_text())
         if not meta["episode_labels"]["is_success"]["source_column_present"]:
             raise ValueError("Atom KVDB requires explicit success labels")
@@ -64,7 +69,9 @@ class AtomKVDBLoader(EpisodeDataLoader):
         with lz4.frame.open(root / "label.pkl", "rb") as stream:
             labels = pickle.load(stream)  # noqa: S301 - trusted local demonstrations
         self._episodes = tuple(
-            self._parse_episode(i, label, joint_state_dim)
+            self._parse_episode(
+                i, label, joint_state_dim, override_is_success=self.override_is_success
+            )
             for i, label in enumerate(labels)
         )
         counts = {
@@ -82,7 +89,13 @@ class AtomKVDBLoader(EpisodeDataLoader):
             raise ValueError("Video keys do not match the Atom episodes and cameras")
 
     @staticmethod
-    def _parse_episode(index: int, label: dict[str, Any], dim: int) -> Episode:
+    def _parse_episode(
+        index: int,
+        label: dict[str, Any],
+        dim: int,
+        *,
+        override_is_success: bool | None = None,
+    ) -> Episode:
         poses = label["pose"]
         indices = [int(v.as_py() if hasattr(v, "as_py") else v) for v in label["index"]]
         if not poses or indices != list(range(len(poses))):
@@ -96,9 +109,98 @@ class AtomKVDBLoader(EpisodeDataLoader):
                 raise ValueError(f"Invalid {key} in episode {index}")
             return vectors
 
-        return Episode(
-            joints("joint_state"), joints("act_joint_state"), bool(label["is_success"])
+        is_success = (
+            bool(override_is_success)
+            if override_is_success is not None
+            else bool(label["is_success"])
         )
+        return Episode(joints("joint_state"), joints("act_joint_state"), is_success)
+
+    def load_grasp_fail_intervals(
+        self,
+        *,
+        source_key: str = "state",
+        filename: str = "extra_annotations.json",
+    ) -> dict[int, list[tuple[int, int]]]:
+        """Load per-episode 0-based inclusive failed-grasp intervals from extra_annotations."""
+        path = self.root / filename
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Expected extra annotations file for grasp-fail truncation: {path}"
+            )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        binding = payload.get("binding") or {}
+        if (
+            "episode_count" in binding
+            and int(binding["episode_count"]) != len(self.episodes)
+        ):
+            raise ValueError(
+                f"{path}: binding episode_count ({binding['episode_count']}) "
+                f"does not match loader episodes ({len(self.episodes)})"
+            )
+        raw_episodes = payload.get("episodes")
+        if not isinstance(raw_episodes, list):
+            raise ValueError(f"{path}: expected 'episodes' list")
+
+        intervals_by_ep: dict[int, list[tuple[int, int]]] = {}
+        for entry in raw_episodes:
+            ep_idx = int(entry["episode_index"])
+            if not 0 <= ep_idx < len(self.episodes):
+                raise IndexError(
+                    f"{path}: episode_index {ep_idx} out of range [0, {len(self.episodes)})"
+                )
+            if ep_idx in intervals_by_ep:
+                raise ValueError(f"{path}: duplicate episode_index {ep_idx}")
+            ep_len = len(self.episodes[ep_idx])
+            if "num_frames" in entry and int(entry["num_frames"]) != ep_len:
+                raise ValueError(
+                    f"{path}: episode {ep_idx} num_frames ({entry['num_frames']}) "
+                    f"does not match label length ({ep_len})"
+                )
+
+            annotations = entry.get("annotations")
+            if isinstance(annotations, dict) and "grasp_fail_intervals" in annotations:
+                raw_gfi = annotations["grasp_fail_intervals"]
+            else:
+                raw_gfi = entry.get("grasp_fail_intervals")
+
+            if raw_gfi is None:
+                raw_list = []
+            elif isinstance(raw_gfi, dict):
+                if source_key not in raw_gfi:
+                    raise KeyError(
+                        f"{path}: episode {ep_idx} grasp_fail_intervals missing "
+                        f"source_key '{source_key}' (available: {sorted(raw_gfi)})"
+                    )
+                raw_list = raw_gfi[source_key] or []
+            elif isinstance(raw_gfi, list):
+                raw_list = raw_gfi
+            else:
+                raise ValueError(
+                    f"{path}: invalid grasp_fail_intervals format for episode {ep_idx}"
+                )
+
+            parsed: list[tuple[int, int]] = []
+            for iv in raw_list:
+                if not isinstance(iv, (list, tuple)) or len(iv) < 2:
+                    raise ValueError(
+                        f"{path}: invalid interval {iv!r} in episode {ep_idx}"
+                    )
+                start, end = int(iv[0]), int(iv[-1])
+                if not (0 <= start <= end < ep_len):
+                    raise ValueError(
+                        f"{path}: interval [{start}, {end}] out of bounds for "
+                        f"episode {ep_idx} (len={ep_len})"
+                    )
+                parsed.append((start, end))
+            intervals_by_ep[ep_idx] = parsed
+
+        if len(intervals_by_ep) != len(self.episodes):
+            raise ValueError(
+                f"{path}: annotated {len(intervals_by_ep)} episodes, "
+                f"expected {len(self.episodes)}"
+            )
+        return intervals_by_ep
 
     @property
     def episodes(self) -> tuple[Episode, ...]:

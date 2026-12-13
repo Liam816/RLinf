@@ -477,3 +477,327 @@ def test_dual_musa_hydra_config_loads_cleanly(monkeypatch):
     assert target.speed_return_min == -664.0
     assert target.speed_return_max == 0.0
     assert target.speed_gamma == 1.0
+
+
+def test_grasp_fail_truncation_frame_limits_and_full_episode_targets():
+    from rlinf.data.datasets.recap.episodes import (
+        EpisodeDataset,
+        compute_grasp_fail_frame_limits,
+    )
+
+    class AnnotatedLoader(EpisodeDataLoader):
+        def __init__(self):
+            # ep 0: failure, len=162, 1 interval [16, 41] => keep 0..101 (102 frames)
+            # ep 1: failure, len=120, 2 intervals [[10, 30], [70, 90]] => first only: 0..90 (91 frames)
+            # ep 2: failure, len=80, interval [15, 40] => 40+60+1=101 clamped to 80
+            # ep 3: failure, len=90, no intervals => keep full 90
+            # ep 4: success, len=200, interval [20, 40] => keep 0..100 (101 frames), targets from full len=200!
+            self._eps = (
+                _make_episode(162, success=False),
+                _make_episode(120, success=False),
+                _make_episode(80, success=False),
+                _make_episode(90, success=False),
+                _make_episode(200, success=True),
+            )
+            self._intervals = {
+                0: [(16, 41)],
+                1: [(10, 30), (70, 90)],
+                2: [(15, 40)],
+                3: [],
+                4: [(20, 40)],
+            }
+
+        @property
+        def episodes(self):
+            return self._eps
+
+        def load_grasp_fail_intervals(self, *, source_key="state", filename="extra_annotations.json"):
+            return self._intervals
+
+        def read_frame(self, episode_index: int, frame_index: int):
+            return {
+                "state": self._eps[episode_index].states[frame_index].copy(),
+                "actions": self._eps[episode_index].actions[frame_index].copy(),
+                "task_id": 0,
+            }
+
+    loader = AnnotatedLoader()
+    limits = compute_grasp_fail_frame_limits(loader, [0, 1, 2, 3, 4], post_frames=60)
+    assert limits == [102, 91, 80, None, 101]
+
+    target = DualReCapTarget(normalize_speed=True, speed_return_min=-200.0)
+    ds = EpisodeDataset(loader, target, [0, 1, 2, 3, 4], frame_limits=limits)
+    assert ds.frame_counts == [102, 91, 80, 90, 101]
+    assert len(ds) == 102 + 91 + 80 + 90 + 101
+
+    # Last frame of ep 0 is frame_index == 41 + 60 == 101, masked out of speed loss.
+    ep0_last = ds[101]
+    assert ep0_last["episode_index"] == 0
+    assert ep0_last["frame_index"] == 101
+    assert ep0_last["target_success"] == pytest.approx(0.0)
+    assert ep0_last["speed_loss_mask"] == pytest.approx(0.0)
+
+    # Last frame of ep 1 uses first interval end 30 + 60 = 90 (ignores second interval [70, 90]).
+    ep1_last = ds[102 + 91 - 1]
+    assert ep1_last["episode_index"] == 1
+    assert ep1_last["frame_index"] == 90
+
+    # Successful ep 4 truncated at frame 100 retains full-episode target -(199 - 100) / 200 = -0.495 (NOT 0.0!).
+    ep4_last = ds[len(ds) - 1]
+    assert ep4_last["episode_index"] == 4
+    assert ep4_last["frame_index"] == 100
+    assert ep4_last["target_speed"] == pytest.approx(-99.0 / 200.0)
+    assert ep4_last["target_success"] == pytest.approx(1.0)
+    assert ep4_last["speed_loss_mask"] == pytest.approx(1.0)
+
+
+def _dummy_multi_loader(
+    dataset_path: str,
+    *,
+    joint_state_dim: int = 4,
+    task_id: int = 0,
+    expected_episodes: int | None = None,
+    expected_frames: int | None = None,
+    expected_successes: int | None = None,
+    override_is_success: bool | None = None,
+):
+    import json
+
+    root = Path(dataset_path)
+    spec = json.loads((root / "spec.json").read_text())
+    eps = tuple(
+        _make_episode(
+            ep["len"],
+            success=(
+                bool(override_is_success)
+                if override_is_success is not None
+                else bool(ep["is_success"])
+            ),
+        )
+        for ep in spec["episodes"]
+    )
+    if expected_episodes is not None:
+        assert len(eps) == expected_episodes
+    if expected_frames is not None:
+        assert sum(map(len, eps)) == expected_frames
+    if expected_successes is not None:
+        assert sum(e.is_success for e in eps) == expected_successes
+
+    class _MemLoader(EpisodeDataLoader):
+        def __init__(self):
+            self.root = root
+            self._eps = eps
+
+        @property
+        def episodes(self):
+            return self._eps
+
+        def load_grasp_fail_intervals(self, *, source_key="state", filename="extra_annotations.json"):
+            from rlinf.data.datasets.recap.atom_kvdb import AtomKVDBLoader
+
+            return AtomKVDBLoader.load_grasp_fail_intervals(
+                self, source_key=source_key, filename=filename
+            )
+
+        def read_frame(self, episode_index: int, frame_index: int):
+            return {
+                "images": {
+                    "base_0_rgb": np.zeros((32, 64, 3), dtype=np.uint8),
+                    "left_wrist_0_rgb": np.zeros((32, 64, 3), dtype=np.uint8),
+                    "right_wrist_0_rgb": np.zeros((32, 64, 3), dtype=np.uint8),
+                },
+                "image_masks": {
+                    "base_0_rgb": True,
+                    "left_wrist_0_rgb": True,
+                    "right_wrist_0_rgb": True,
+                },
+                "state": self._eps[episode_index].states[frame_index].copy(),
+                "actions": self._eps[episode_index].actions[frame_index].copy(),
+                "task_id": task_id,
+            }
+
+    return _MemLoader()
+
+
+def test_build_episode_dataloaders_multi_dataset_cap_and_truncation_switch(tmp_path):
+    import json
+
+    from omegaconf import OmegaConf
+
+    from rlinf.data.datasets.recap.episodes import build_episode_dataloaders
+
+    # Dataset A: 4 success eps (len 100 each => 400 frames), no cap, no truncation.
+    ds_a = tmp_path / "ds_a"
+    ds_a.mkdir()
+    (ds_a / "spec.json").write_text(
+        json.dumps({"episodes": [{"len": 100, "is_success": True} for _ in range(4)]})
+    )
+
+    # Dataset B: 5 failure eps (label.pkl says True, overridden to False), len=150 each.
+    # Grasp fail interval [20, 40] => truncated to 0..100 (101 frames/ep).
+    # max_train_episodes=3 => train gets eps 0,1,2 (3*101=303 frames); eval gets eps 3,4 untruncated (2*150=300 frames).
+    ds_b = tmp_path / "ds_b"
+    ds_b.mkdir()
+    (ds_b / "spec.json").write_text(
+        json.dumps({"episodes": [{"len": 150, "is_success": True} for _ in range(5)]})
+    )
+    (ds_b / "extra_annotations.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "binding": {"episode_count": 5},
+                "episodes": [
+                    {
+                        "episode_index": i,
+                        "num_frames": 150,
+                        "annotations": {
+                            "grasp_fail_intervals": {
+                                "state": [[20, 40]],
+                                "action": [[12, 40]],
+                            }
+                        },
+                    }
+                    for i in range(5)
+                ],
+            }
+        )
+    )
+
+    def make_cfg(enable_trunc: bool, out_dir: Path):
+        return OmegaConf.create(
+            {
+                "runner": {"logger": {"log_path": str(out_dir)}},
+                "actor": {"micro_batch_size": 4},
+                "data": {
+                    "enable_grasp_fail_truncation": enable_trunc,
+                    "grasp_fail_post_frames": 60,
+                    "grasp_fail_interval_source": "state",
+                    "train_data_paths": [
+                        {
+                            "name": "ds_a",
+                            "dataset_path": str(ds_a),
+                            "expected_episodes": 4,
+                            "expected_frames": 400,
+                            "expected_successes": 4,
+                            "truncate_after_first_grasp_fail": False,
+                            "max_train_episodes": None,
+                        },
+                        {
+                            "name": "ds_b",
+                            "dataset_path": str(ds_b),
+                            "override_is_success": False,
+                            "expected_episodes": 5,
+                            "expected_frames": 750,
+                            "expected_successes": 0,
+                            "truncate_after_first_grasp_fail": True,
+                            "grasp_fail_post_frames": 60,
+                            "max_train_episodes": 3,
+                            "eval_remaining": True,
+                        },
+                    ],
+                    "loader": {
+                        "_target_": f"{__name__}._dummy_multi_loader",
+                        "joint_state_dim": 4,
+                        "task_id": 0,
+                    },
+                    "target": {
+                        "_target_": "rlinf.data.datasets.recap.targets.DualReCapTarget",
+                        "normalize_speed": True,
+                        "speed_return_min": -200.0,
+                        "speed_return_max": 0.0,
+                    },
+                    "collator": {
+                        "_target_": "rlinf.models.embodiment.value_model.recap.data_collator.VisionValueCollator",
+                        "state_width": 8,
+                        "image_processor": {
+                            "_target_": "rlinf.models.embodiment.value_model.recap.processing.ValueImageProcessor",
+                            "image_size": [32, 64],
+                            "do_augment": False,
+                        },
+                    },
+                    "train_num_workers": 0,
+                    "eval_num_workers": 0,
+                    "eval_batch_size": 4,
+                    "pin_memory": False,
+                    "seed": 42,
+                },
+            }
+        )
+
+    # 1) Switch ON: ds_b train truncated to 3*101=303 frames; total train=400+303=703; eval=[("ds_b", 300)].
+    out_on = tmp_path / "run_on"
+    train_loader, eval_loaders, _ = build_episode_dataloaders(
+        make_cfg(True, out_on), rank=0, world_size=1
+    )
+    assert len(train_loader.dataset) == 400 + 303
+    assert len(eval_loaders) == 1
+    assert eval_loaders[0][0] == "ds_b"
+    assert eval_loaders[0][1].dataset.episode_ids == (3, 4)
+    assert len(eval_loaders[0][1].dataset) == 300  # eval split stays untruncated!
+    manifest_on = json.loads((out_on / "split.json").read_text())
+    assert manifest_on["train"]["episodes"] == 7
+    assert manifest_on["train"]["success_episodes"] == 4
+    assert manifest_on["train"]["failure_episodes"] == 3
+    assert manifest_on["train"]["frames"] == 703
+    assert manifest_on["datasets"][1]["truncate_after_first_grasp_fail"] is True
+    assert manifest_on["datasets"][1]["test"]["episode_ids"] == [3, 4]
+
+    # 2) Master switch OFF: truncation disabled globally => ds_b train keeps 3*150=450 frames!
+    out_off = tmp_path / "run_off"
+    train_loader_off, eval_loaders_off, _ = build_episode_dataloaders(
+        make_cfg(False, out_off), rank=0, world_size=1
+    )
+    assert len(train_loader_off.dataset) == 400 + 450
+    assert len(eval_loaders_off[0][1].dataset) == 300
+
+
+def test_mixed_dual_musa_hydra_config_matches_requirements(monkeypatch):
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+
+    repo_root = Path(__file__).resolve().parents[2]
+    config_dir = repo_root / "examples/offline_rl/config"
+    monkeypatch.setenv("REPO_PATH", str(repo_root))
+
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        base_cfg = compose(config_name="recap_scissors_qwen3_vl_dual_value_sft_musa")
+        mixed_cfg = compose(
+            config_name="recap_scissors_mixed_qwen3_vl_dual_value_sft_musa"
+        )
+
+    assert mixed_cfg.data.enable_grasp_fail_truncation is True
+    assert mixed_cfg.data.grasp_fail_post_frames == 60
+    entries = {e.name: e for e in mixed_cfg.data.train_data_paths}
+    assert list(entries.keys()) == [
+        "atom_20261201_150115",
+        "atom_20261201_161428",
+        "atom_20261211_153717",
+        "atom_20261211_154507",
+        "atom_20261211_155447",
+    ]
+    # Requirement 1: truncation enabled ONLY on 153717, 154507, 155447
+    assert entries["atom_20261201_150115"].truncate_after_first_grasp_fail is False
+    assert entries["atom_20261201_161428"].truncate_after_first_grasp_fail is False
+    for name in ("atom_20261211_153717", "atom_20261211_154507", "atom_20261211_155447"):
+        assert entries[name].truncate_after_first_grasp_fail is True
+        assert entries[name].grasp_fail_post_frames == 60
+        assert entries[name].override_is_success is False
+
+    # Requirement 2: first 20 episodes cap ONLY on 154507 and 155447
+    assert entries["atom_20261201_150115"].max_train_episodes is None
+    assert entries["atom_20261201_161428"].max_train_episodes is None
+    assert entries["atom_20261211_153717"].max_train_episodes is None
+    assert entries["atom_20261211_154507"].max_train_episodes == 20
+    assert entries["atom_20261211_155447"].max_train_episodes == 20
+
+    # Other training/model/optim/fsdp hyperparameters stay identical to base dual config.
+    assert mixed_cfg.actor.model == base_cfg.actor.model
+    assert mixed_cfg.actor.optim == base_cfg.actor.optim
+    assert mixed_cfg.actor.fsdp_config == base_cfg.actor.fsdp_config
+    assert mixed_cfg.actor.micro_batch_size == base_cfg.actor.micro_batch_size
+    assert mixed_cfg.actor.global_batch_size == base_cfg.actor.global_batch_size
+    assert mixed_cfg.runner.max_steps == base_cfg.runner.max_steps
+    target = instantiate(mixed_cfg.data.target)
+    assert isinstance(target, DualReCapTarget)
+    assert target.speed_return_min == -696.0
+
