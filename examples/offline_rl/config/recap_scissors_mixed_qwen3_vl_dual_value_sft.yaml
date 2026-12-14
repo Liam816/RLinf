@@ -1,0 +1,147 @@
+# CUDA (8x RTX 4090 48GB, NCCL backend) dual-head (V_speed + V_succ) value SFT run
+# on 5 Atom pick_scissor datasets (normal success + retry success + fast/slow failures),
+# using Scheme A speed loss mask on failures, explicit grasp_fail_intervals truncation
+# (+60 frames after first interval end) on the 3 failure datasets, and first-20 episode
+# caps on atom_20261211_154507 and atom_20261211_155447 (holding out remaining episodes for eval).
+# Set REPO_PATH to the checkout and optionally override SCISSORS_DATA_ROOT, QWEN3_VL_PATH and RUN_DIR.
+defaults:
+- model/recap_qwen3_vl_dual_value_model@actor.model
+- hybrid_engines/fsdp@actor.fsdp_config
+- _self_
+- override hydra/job_logging: stdout
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+  - file://${oc.env:REPO_PATH}/examples/offline_rl/config/
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-7
+runner:
+  task_type: sft
+  logger:
+    log_path: ${oc.env:RUN_DIR,./logs/scissors_mixed_qwen3_vl_dual_${now:%Y%m%d_%H%M%S}}
+    project_name: rlinf_recap
+    experiment_name: scissors_mixed_qwen3_vl_dual
+    logger_backends: [tensorboard]
+  max_epochs: -1
+  # Keep the exact same 4000-step / 10000-step cosine schedule as the single-dataset run.
+  max_steps: 4000
+  val_check_interval: ${runner.max_steps}
+  save_interval: ${runner.max_steps}
+data:
+  # Explicit special switch for extra_annotations.json grasp_fail_intervals episode truncation.
+  # When true, datasets with truncate_after_first_grasp_fail=true keep frames [0, grasp_fail_intervals[0][-1] + 60].
+  enable_grasp_fail_truncation: true
+  grasp_fail_post_frames: 60
+  grasp_fail_interval_source: state
+  train_data_paths:
+  - name: atom_20261201_150115
+    dataset_path: ${oc.env:SCISSORS_DATA_ROOT,/mnt/cpfs/heping/data/private}/atom_20261201_150115_without_ep0000_kvdb
+    expected_episodes: 100
+    expected_frames: 42191
+    expected_successes: 100
+    truncate_after_first_grasp_fail: false
+    max_train_episodes: null
+  - name: atom_20261201_161428
+    dataset_path: ${oc.env:SCISSORS_DATA_ROOT,/mnt/cpfs/heping/data/private}/atom_20261201_161428_kvdb
+    expected_episodes: 101
+    expected_frames: 49190
+    expected_successes: 101
+    truncate_after_first_grasp_fail: false
+    max_train_episodes: null
+  - name: atom_20261211_153717
+    dataset_path: ${oc.env:SCISSORS_DATA_ROOT,/mnt/cpfs/heping/data/private}/atom_20261211_153717_kvdb
+    override_is_success: false
+    expected_episodes: 10
+    expected_frames: 1340
+    expected_successes: 0
+    truncate_after_first_grasp_fail: true
+    grasp_fail_post_frames: 60
+    max_train_episodes: null
+  - name: atom_20261211_154507
+    dataset_path: ${oc.env:SCISSORS_DATA_ROOT,/mnt/cpfs/heping/data/private}/atom_20261211_154507_kvdb
+    override_is_success: false
+    expected_episodes: 32
+    expected_frames: 5837
+    expected_successes: 0
+    truncate_after_first_grasp_fail: true
+    grasp_fail_post_frames: 60
+    max_train_episodes: 20
+    eval_remaining: true
+  - name: atom_20261211_155447
+    dataset_path: ${oc.env:SCISSORS_DATA_ROOT,/mnt/cpfs/heping/data/private}/atom_20261211_155447_kvdb
+    override_is_success: false
+    expected_episodes: 30
+    expected_frames: 7569
+    expected_successes: 0
+    truncate_after_first_grasp_fail: true
+    grasp_fail_post_frames: 60
+    max_train_episodes: 20
+    eval_remaining: true
+  loader:
+    _target_: rlinf.data.datasets.recap.atom_kvdb.AtomKVDBLoader
+    joint_state_dim: ${actor.model.state_dim}
+    task_id: 0
+  target:
+    _target_: rlinf.data.datasets.recap.targets.DualReCapTarget
+    step_reward: -1.0
+    success_reward: 0.0
+    speed_gamma: 1.0
+    normalize_speed: true
+    # Longest successful episode across 150115 (max 665) & 161428 (max 697) => -(697 - 1) = -696.0.
+    speed_return_min: -696.0
+    speed_return_max: 0.0
+    clip_speed: false
+  collator:
+    _target_: rlinf.models.embodiment.value_model.recap.data_collator.VisionValueCollator
+    state_width: ${actor.model.action_dim}
+    image_processor:
+      _target_: rlinf.models.embodiment.value_model.recap.processing.ValueImageProcessor
+      image_size: ${actor.model.image_size}
+      do_augment: true
+  train_num_workers: 3
+  eval_num_workers: 0
+  multiprocessing_context: spawn
+  eval_batch_size: 8
+  prefetch_factor: 2
+  persistent_workers: true
+  pin_memory: true
+  seed: 42
+algorithm:
+  adv_type: gae
+actor:
+  group_name: ScissorsMixedQwen3VLDualValueActor
+  training_backend: fsdp
+  micro_batch_size: 8
+  global_batch_size: 64
+  seed: 0
+  model:
+    qwen3_vl_path: ${oc.env:QWEN3_VL_PATH,/mnt/cpfs/heping/checkpoints/Qwen3-VL-4B-Instruct}
+  optim:
+    lr: 3.0e-05
+    value_lr: 0.0002
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 0.01
+    clip_grad: 1.0
+    lr_scheduler: cosine
+    min_lr_rate: 0.1
+    lr_warmup_steps: 250
+    total_training_steps: 10000
+  fsdp_config:
+    strategy: fsdp
+    sharding_strategy: no_shard
+    use_orig_params: true
+    gradient_checkpointing: false
+    mixed_precision:
+      param_dtype: ${actor.model.precision}
+      reduce_dtype: ${actor.model.precision}
+      buffer_dtype: ${actor.model.precision}
+reward:
+  use_reward_model: false
+critic:
+  use_critic_model: false
